@@ -8,12 +8,23 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "asteroid>=0.7.0",
+    "fastapi>=0.165.0",
+    "google>=3.0.0",
+    "google-cloud-storage>=3.17.2",
     "ipykernel>=7.4.0",
+    "librosa>=1.0.1",
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
     "pandas>=3.1.1",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "python-multipart>=0.0.34",
+    "scipy>=1.18.1",
     "soundfile>=0.14.0",
+    "torch>=2.15.0",
     "tqdm>=4.70.1",
+    "uvicorn>=0.54.0",
 ]
 
 [project.scripts]
