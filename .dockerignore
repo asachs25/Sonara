@@ -1,0 +1,13 @@
+.git
+.venv
+.env
+.envrc
+.DS_Store
+__pycache__
+*.py[oc]
+new_flac
+raw_data
+checkpoints
+annette_notebook
+heru-jp_notebooks
+scripts
