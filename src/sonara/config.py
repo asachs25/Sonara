@@ -1,4 +1,7 @@
-"""Helpers to read settings from environment variables (loaded from .env)."""
+"""Read settings from environment variables (loaded from .env when present).
+
+An empty variable counts as unset: its default is used.
+"""
 
 import os
 
@@ -8,10 +11,8 @@ load_dotenv()
 
 
 def _raw(name: str) -> str | None:
-  value = os.getenv(name)
-  if value is None or value.strip() == "":
-    return None
-  return value.strip()
+  value = os.getenv(name, "").strip()
+  return value or None
 
 
 def env_str(name: str, default: str) -> str:
@@ -27,12 +28,7 @@ def env_required(name: str) -> str:
 
 def env_int(name: str, default: int) -> int:
   value = _raw(name)
-  if value is None:
-    return default
-  number = int(value)
-  if number <= 0:
-    raise ValueError(f"{name} must be > 0, got {value}")
-  return number
+  return default if value is None else int(float(value))
 
 
 def env_float(name: str, default: float) -> float:
@@ -41,26 +37,22 @@ def env_float(name: str, default: float) -> float:
 
 
 def env_fraction(name: str, default: float) -> float:
-  """Read a ratio in (0, 1]. Values above 1 are treated as percentages."""
-  value = _raw(name)
-  if value is None:
-    return default
-  number = float(value)
-  if number > 1.0:
-    number /= 100.0
-  if not 0.0 < number <= 1.0:
+  """A ratio in (0, 1]. Values above 1 are read as percentages."""
+  value = env_float(name, default)
+  if value > 1.0:
+    value /= 100.0
+  if not 0.0 < value <= 1.0:
     raise ValueError(f"{name} must be between 0 and 1 (or 0-100), got {value}")
-  return number
+  return value
 
 
 def env_bool(name: str, default: bool) -> bool:
   value = _raw(name)
   if value is None:
     return default
-  value = value.lower()
-  if value in ("1", "true", "yes", "y", "on"):
+  if value.lower() in ("1", "true", "yes", "y", "on"):
     return True
-  if value in ("0", "false", "no", "n", "off"):
+  if value.lower() in ("0", "false", "no", "n", "off"):
     return False
   raise ValueError(f"{name} must be a boolean, got {value}")
 

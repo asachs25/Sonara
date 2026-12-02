@@ -1,0 +1,317 @@
+"""Train the speaker separation model (DPRNN-TasNet)."""
+
+from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
+import random
+import time
+
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader
+
+from src.sonara.model import build_model
+from src.sonara.training.config import MODEL_SIZES, TrainConfig
+from src.sonara.training.data import (
+    ConversationCache,
+    RemixDataset,
+    count_snippets,
+    iter_chunks,
+    open_bucket,
+    read_splits,
+    sample_conversations,
+)
+from src.sonara.training.losses import (
+    conversation_loss,
+    conversation_metrics,
+    mixture_consistency,
+)
+
+# Called with (checkpoint path, epoch, val loss) every time the model improves.
+OnBestCheckpoint = Callable[[Path, int, float], None]
+
+
+def log(message: str) -> None:
+  print(message, flush=True)
+
+
+def set_seed(seed: int) -> None:
+  random.seed(seed)
+  np.random.seed(seed)
+  torch.manual_seed(seed)
+  torch.cuda.manual_seed_all(seed)
+
+
+def load_weights(model: nn.Module, source: str, project_id: str | None, tmp_dir: Path) -> None:
+  """Start from saved weights: a local path or gs://bucket/blob."""
+  path = Path(source)
+  if source.startswith("gs://"):
+    bucket_name, _, blob_name = source.removeprefix("gs://").partition("/")
+    path = tmp_dir / "init_checkpoint.pth"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    open_bucket(bucket_name, project_id).blob(blob_name).download_to_filename(str(path))
+  model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+  log(f"[sonara] initialised weights from {source}")
+
+
+class Step:
+  """Everything needed to run the model on a batch."""
+
+  def __init__(self, model: nn.Module, config: TrainConfig, device: torch.device):
+    self.model = model
+    self.config = config
+    self.device = device
+    self.use_amp = device.type == "cuda" and config.use_amp
+    self.augment = config.augment if config.augment.enabled else None
+
+  def mix(
+      self, tracks: torch.Tensor, generator: torch.Generator | None, augmented: bool
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """(mixtures, targets) for a batch of tracks: their plain sum, or a noisy,
+    reverberant mixture with dry targets (see augment.py)."""
+    tracks = tracks.to(self.device, non_blocking=True)
+    if augmented:
+      return self.augment(tracks, generator)
+    return tracks.sum(dim=1, keepdim=True), tracks
+
+  def separate(self, mixtures: torch.Tensor) -> torch.Tensor:
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+      predictions = self.model(mixtures).float()
+    if self.config.mixture_consistency:
+      predictions = mixture_consistency(predictions, mixtures)
+    return predictions
+
+  def loss(
+      self, predictions: torch.Tensor, targets: torch.Tensor, mixtures: torch.Tensor
+  ) -> torch.Tensor:
+    c = self.config
+    return conversation_loss(
+        predictions, targets, mixtures, c.snr_max_db,
+        overlap_weight=c.overlap_weight, leak_weight=c.leak_weight,
+        silence_weight=c.silence_weight,
+    )  # fmt: skip
+
+
+def train_one_epoch(
+    step: Step,
+    optimizer: torch.optim.Optimizer,
+    warmup: torch.optim.lr_scheduler.LambdaLR | None,
+    cache: ConversationCache,
+    counts: dict[str, int],
+    generator: torch.Generator,
+    timer: dict[str, float],
+) -> float:
+  """One pass over the training conversations (in the order of `counts`).
+  Returns the mean loss."""
+  config = step.config
+  step.model.train()
+  loss_sum = torch.zeros((), device=step.device)  # kept on the GPU: no sync per batch
+  items = 0
+  for snippets in iter_chunks(cache, counts, config.snippet_duration, config.chunk_snippets, timer):
+    dataset = RemixDataset(snippets, config.mix_prob, config.mix_gain_db)
+    loader = DataLoader(
+        dataset, batch_size=config.batch_size, shuffle=True, pin_memory=step.device.type == "cuda"
+    )
+    for tracks in loader:
+      mixtures, targets = step.mix(tracks, generator, augmented=step.augment is not None)
+      loss = step.loss(step.separate(mixtures), targets, mixtures)
+
+      optimizer.zero_grad(set_to_none=True)
+      loss.backward()
+      nn.utils.clip_grad_norm_(step.model.parameters(), max_norm=5.0)
+      optimizer.step()
+      if warmup is not None and warmup.last_epoch < config.warmup_steps:
+        warmup.step()
+
+      loss_sum += loss.detach() * len(tracks)
+      items += len(tracks)
+  return loss_sum.item() / max(1, items)
+
+
+class Scores:
+  """Loss and metrics averaged over an evaluation."""
+
+  def __init__(self) -> None:
+    self.loss_sum = 0.0
+    self.items = 0
+    self.values: dict[str, list[float]] = {}
+
+  def add(self, loss, predictions, targets, mixtures) -> None:
+    self.loss_sum += loss.item() * len(targets)
+    self.items += len(targets)
+    for name, values in conversation_metrics(predictions, targets, mixtures).items():
+      self.values.setdefault(name, []).extend(values[~values.isnan()].tolist())
+
+  def summary(self) -> dict[str, float]:
+    means = {name: float(np.mean(v)) if v else float("nan") for name, v in self.values.items()}
+    means["si_sdri"] = (means["si_sdri_best"] + means["si_sdri_worst"]) / 2.0
+    means["loss"] = self.loss_sum / max(1, self.items)
+    return means
+
+
+@torch.no_grad()
+def evaluate(
+    step: Step, cache: ConversationCache, counts: dict[str, int], timer: dict[str, float]
+) -> dict[str, dict[str, float]]:
+  """Scores on the clean mixtures, and on augmented ones when augmentation is on.
+
+  Returns {"clean": metrics} or {"augmented": metrics, "clean": metrics}, both
+  computed in one pass over the audio. The augmented mixtures always use the
+  same seed, so every epoch is scored on the same ones.
+  """
+  config = step.config
+  step.model.eval()
+  variants = ["augmented", "clean"] if step.augment else ["clean"]
+  scores = {variant: Scores() for variant in variants}
+  generator = torch.Generator(device=step.device).manual_seed(config.seed + 1)
+
+  for snippets in iter_chunks(cache, counts, config.snippet_duration, config.chunk_snippets, timer):
+    for tracks in DataLoader(snippets, batch_size=config.batch_size):
+      for variant in variants:
+        mixtures, targets = step.mix(tracks, generator, augmented=variant == "augmented")
+        predictions = step.separate(mixtures)
+        scores[variant].add(step.loss(predictions, targets, mixtures), predictions, targets, mixtures)
+  return {variant: s.summary() for variant, s in scores.items()}
+
+
+def describe(metrics: dict[str, float]) -> str:
+  return (
+      f"si_sdri={metrics['si_sdri']:.2f}dB "
+      f"(best={metrics['si_sdri_best']:.2f} worst={metrics['si_sdri_worst']:.2f}) "
+      f"ovl_si_sdri={metrics['overlap_si_sdri']:.2f}dB "
+      f"leak={metrics['leak_db']:.1f}dB noise={metrics['noise_db']:.1f}dB"
+  )
+
+
+def describe_all(results: dict[str, dict[str, float]]) -> str:
+  return " | ".join(
+      f"{variant}: loss={m['loss']:.6f} {describe(m)}" for variant, m in results.items()
+  )
+
+
+def train(
+    config: TrainConfig,
+    bucket_name: str,
+    project_id: str | None = None,
+    splits_csv: Path = Path("data/conversation_splits.csv"),
+    data_prefix: str = "data/",
+    cache_dir: Path = Path("/tmp/sonara_cache"),
+    out_dir: Path = Path("checkpoints"),
+    on_best_checkpoint: OnBestCheckpoint | None = None,
+) -> dict:
+  """Train, keep the checkpoint with the best val loss, score it on the test split."""
+  set_seed(config.seed)
+  device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+  gpu = torch.cuda.get_device_name(0) if device.type == "cuda" else None
+  if device.type == "cuda":
+    torch.set_float32_matmul_precision("high")
+  log(f"[sonara] {config} device={device} gpu={gpu}")
+
+  # Data: download every split once, and count its snippets.
+  bucket = open_bucket(bucket_name, project_id)
+  conversations = sample_conversations(
+      read_splits(splits_csv, bucket), config.data_fraction, config.seed
+  )
+  max_cache_bytes = int(config.max_cache_gb * 1024**3) or None
+  cache = ConversationCache(bucket, data_prefix, cache_dir, max_cache_bytes)
+  counts = {}
+  for split in ("val", "test", "train"):
+    log(f"[sonara] caching split={split} ({len(conversations[split])} conversations)...")
+    counts[split] = count_snippets(cache, conversations[split], config.snippet_duration)
+  totals = {split: sum(c.values()) for split, c in counts.items()}
+  log(f"[sonara] snippets {totals} | cache={cache.size_bytes() / 1024**3:.2f} GiB")
+
+  # Model and optimizer.
+  model = build_model(**MODEL_SIZES[config.model_size])
+  if config.init_checkpoint:
+    load_weights(model, config.init_checkpoint, project_id, cache_dir)
+  model = model.to(device)
+  step = Step(model, config, device)
+  optimizer_class = torch.optim.AdamW if config.optimizer == "adamw" else torch.optim.Adam
+  optimizer = optimizer_class(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
+  # Linear warmup over the first steps, then the LR is halved when the val loss stalls.
+  warmup = None
+  if config.warmup_steps > 0:
+    warmup = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda i: min(1.0, (i + 1) / config.warmup_steps)
+    )
+  on_plateau = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=2)
+  train_generator = torch.Generator(device=device).manual_seed(config.seed)
+
+  # With augmentation, the checkpoint is chosen on the augmented val mixtures
+  # (closer to real recordings); the clean ones are logged for comparison.
+  selection = "augmented" if step.augment else "clean"
+  out_dir.mkdir(parents=True, exist_ok=True)
+  checkpoint = out_dir / f"{config.run_name}_best.pth"
+  best_val_loss = float("inf")
+  epochs_without_improvement = 0
+  epochs_run = 0
+
+  try:
+    if config.init_checkpoint:
+      log(f"[epoch 000/{config.epochs:03d}] starting model | val {describe_all(evaluate(step, cache, counts['val'], {}))}")
+
+    for epoch in range(1, config.epochs + 1):
+      epochs_run = epoch
+      started = time.perf_counter()
+      timer: dict[str, float] = {}
+
+      train_ids = list(counts["train"])
+      random.Random(config.seed + epoch).shuffle(train_ids)
+      train_loss = train_one_epoch(
+          step, optimizer, warmup, cache, {i: counts["train"][i] for i in train_ids},
+          train_generator, timer,
+      )  # fmt: skip
+      train_time = time.perf_counter() - started
+
+      results = evaluate(step, cache, counts["val"], timer)
+      val = results[selection]
+      on_plateau.step(val["loss"])
+
+      improved = val["loss"] < best_val_loss
+      if improved:
+        best_val_loss = val["loss"]
+        epochs_without_improvement = 0
+        torch.save(model.state_dict(), checkpoint)
+        if on_best_checkpoint is not None:
+          on_best_checkpoint(checkpoint, epoch, best_val_loss)
+      else:
+        epochs_without_improvement += 1
+
+      total_time = time.perf_counter() - started
+      log(
+          f"[epoch {epoch:03d}/{config.epochs:03d}] train_loss={train_loss:.6f} "
+          f"val_loss={val['loss']:.6f} val_{describe(val)} "
+          f"lr={optimizer.param_groups[0]['lr']:.2e} time={total_time:.1f}s "
+          f"(train={train_time:.0f}s val={total_time - train_time:.0f}s "
+          f"waiting_for_data={timer.get('waiting_for_data', 0.0):.0f}s)"
+          f"{' *best*' if improved else ''}"
+      )
+      if selection == "augmented":
+        log(f"[epoch {epoch:03d}] clean val: {describe(results['clean'])}")
+
+      if epochs_without_improvement >= config.patience:
+        log(f"[sonara] early stopping at epoch {epoch} (no improvement for {config.patience} epochs)")
+        break
+
+    model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
+    test = evaluate(step, cache, counts["test"], {})
+  finally:
+    if config.cleanup_cache:
+      cache.clear([conv_id for ids in conversations.values() for conv_id in ids])
+
+  log(f"[sonara] finished best_val_loss={best_val_loss:.6f} | test {describe_all(test)}")
+  return {
+      "run_name": config.run_name,
+      "config": asdict(config),
+      "device": str(device),
+      "gpu": gpu,
+      "conversations": {split: len(ids) for split, ids in conversations.items()},
+      "snippets": totals,
+      "epochs_run": epochs_run,
+      "best_val_loss": round(best_val_loss, 6),
+      "selected_on": selection,
+      "test": {variant: {k: round(v, 3) for k, v in m.items()} for variant, m in test.items()},
+      "model_local_path": str(checkpoint),
+  }

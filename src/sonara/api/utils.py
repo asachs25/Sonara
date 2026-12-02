@@ -1,59 +1,94 @@
-"""Training job helpers: run a training and publish its results to GCS."""
+"""Helpers of the API: load the model, read the audio, build the answer."""
 
-from dataclasses import asdict
-import json
-import os
+import io
 from pathlib import Path
+import zipfile
 
+from fastapi import HTTPException
+from google.api_core import exceptions as google_exceptions
 from google.cloud import storage
+import soundfile as sf
+import torch
 
-from src.sonara.config import env_required, env_str, gcp_project_id
-from src.sonara.training.dprnn import TrainConfig, train_dprnn_model
-
-
-def upload_to_gcs(local_file: Path, blob_name: str) -> str:
-  """Upload a local file to the configured bucket and return its gs:// URI."""
-  bucket_name = env_required("GCS_BUCKET_NAME")
-  bucket = storage.Client(project=gcp_project_id()).bucket(bucket_name)
-  bucket.blob(blob_name).upload_from_filename(str(local_file))
-  return f"gs://{bucket_name}/{blob_name}"
+from src.sonara.audio import SAMPLE_RATE, to_mono_8k
+from src.sonara.config import env_bool, env_int, env_required, env_str
+from src.sonara.model import load_model
 
 
-def default_train_config() -> TrainConfig:
-  is_cloud_run = bool(os.getenv("CLOUD_RUN_JOB") or os.getenv("K_SERVICE"))
-  return TrainConfig.from_env(is_cloud_run)
+def load_model_from_env():
+  """The model named MODEL_NAME (in MODELS_DIR), and how to run it."""
+  path = Path(env_str("MODELS_DIR", "models")) / f"{env_required('MODEL_NAME')}.pth"
+  if not path.is_file():
+    raise RuntimeError(f"Model file not found: {path}")
 
-
-def run_training_and_upload(config: TrainConfig) -> tuple[dict, str, str]:
-  """Train the model, upload the best checkpoint and a JSON report to GCS."""
-  models_prefix = env_str("GCS_MODELS_PREFIX", "models/dprnn").strip("/")
-  out_dir = Path(env_str("SONARA_OUT_DIR", "checkpoints"))
-
-  def upload_checkpoint(path: Path, epoch: int, val_loss: float) -> None:
-    uri = upload_to_gcs(path, f"{models_prefix}/{path.name}")
-    print(
-        f"[sonara] uploaded best checkpoint (epoch={epoch}, val_loss={val_loss:.6f}) -> {uri}",
-        flush=True,
-    )
-
-  results = train_dprnn_model(
-      config=config,
-      splits_csv=Path(env_str("SPLITS_CSV_PATH", "data/conversation_splits.csv")),
-      bucket_name=env_required("GCS_BUCKET_NAME"),
-      project_id=gcp_project_id(),
-      data_prefix=env_str("GCS_DATA_PREFIX", "data/"),
-      cache_dir=Path(env_str("SONARA_CACHE_DIR", "/tmp/sonara_cache")),
-      out_dir=out_dir,
-      on_best_checkpoint=upload_checkpoint,
+  settings = dict(
+      # true for models trained with MIXTURE_CONSISTENCY (dprnn_v10).
+      consistent=env_bool("MODEL_MIXTURE_CONSISTENCY", False),
+      leak_gate=env_bool("LEAK_GATE", False),
   )
+  return load_model(path), path.stem, settings
 
-  model_path = Path(results["model_local_path"])
-  model_uri = upload_to_gcs(model_path, f"{models_prefix}/{model_path.name}")
 
-  report_path = out_dir / f"{config.run_name}_report.json"
-  report_path.write_text(
-      json.dumps({**results, "model_gcs_uri": model_uri}, indent=2), encoding="utf-8"
-  )
-  report_uri = upload_to_gcs(report_path, f"{models_prefix}/{report_path.name}")
+def split_gcs_uri(uri: str) -> tuple[str, str]:
+  """gs://bucket/path -> (bucket, path)."""
+  bucket, _, path = uri.removeprefix("gs://").partition("/")
+  if not uri.startswith("gs://") or not bucket:
+    raise HTTPException(status_code=400, detail=f"Invalid GCS URI: {uri}")
+  return bucket, path
 
-  return results, model_uri, report_uri
+
+def download_from_gcs(uri: str) -> bytes:
+  bucket, path = split_gcs_uri(uri)
+  try:
+    return storage.Client().bucket(bucket).blob(path).download_as_bytes()
+  except google_exceptions.NotFound:
+    raise HTTPException(status_code=404, detail=f"Not found: {uri}")
+  except google_exceptions.Forbidden:
+    raise HTTPException(status_code=403, detail=f"No access to {uri}")
+
+
+def read_mixture(audio_file) -> torch.Tensor:
+  """Decode an audio file (bytes or file object) to mono 8 kHz."""
+  if isinstance(audio_file, bytes):
+    audio_file = io.BytesIO(audio_file)
+  try:
+    audio, sample_rate = sf.read(audio_file, dtype="float32", always_2d=True)
+  except sf.LibsndfileError:
+    raise HTTPException(status_code=400, detail="Unreadable audio file.")
+  mixture = torch.from_numpy(to_mono_8k(audio, sample_rate))
+
+  max_seconds = env_int("PREDICT_MAX_SECONDS", 14400)
+  if len(mixture) > max_seconds * SAMPLE_RATE:
+    raise HTTPException(status_code=413, detail=f"Audio is longer than {max_seconds} seconds.")
+  if len(mixture) == 0 or mixture.std() == 0:
+    raise HTTPException(status_code=400, detail="Audio is empty or silent.")
+  return mixture
+
+
+def to_wav_files(speakers: torch.Tensor) -> dict[str, bytes]:
+  """{"speaker_0.wav": ..., "speaker_1.wav": ...}"""
+  files = {}
+  for index, speaker in enumerate(speakers):
+    wav = io.BytesIO()
+    sf.write(wav, speaker.numpy(), SAMPLE_RATE, format="WAV")
+    files[f"speaker_{index}.wav"] = wav.getvalue()
+  return files
+
+
+def to_zip(files: dict[str, bytes]) -> bytes:
+  archive = io.BytesIO()
+  with zipfile.ZipFile(archive, "w") as zip_file:
+    for name, data in files.items():
+      zip_file.writestr(name, data)
+  return archive.getvalue()
+
+
+def upload_to_gcs(files: dict[str, bytes], folder_uri: str) -> dict[str, str]:
+  """Write the files into gs://bucket/folder/ and return their URIs."""
+  bucket_name, folder = split_gcs_uri(folder_uri.rstrip("/") + "/")
+  bucket = storage.Client().bucket(bucket_name)
+  uris = {}
+  for name, data in files.items():
+    bucket.blob(folder + name).upload_from_string(data, content_type="audio/wav")
+    uris[name] = f"gs://{bucket_name}/{folder}{name}"
+  return uris
