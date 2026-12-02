@@ -14,3 +14,7 @@ wheels/
 open-*
 raw_data
 new_flac
+
+# Training and evaluation outputs
+checkpoints/
+eval_out/

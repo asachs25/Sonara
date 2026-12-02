@@ -1,5 +1,6 @@
 """Helpers of the API: load the model, read the audio, build the answer."""
 
+from functools import cache
 import io
 from pathlib import Path
 import zipfile
@@ -29,6 +30,12 @@ def load_model_from_env():
   return load_model(path), path.stem, settings
 
 
+@cache
+def gcs_client() -> storage.Client:
+  """One client for the whole server: creating one costs an authentication."""
+  return storage.Client()
+
+
 def split_gcs_uri(uri: str) -> tuple[str, str]:
   """gs://bucket/path -> (bucket, path)."""
   bucket, _, path = uri.removeprefix("gs://").partition("/")
@@ -40,26 +47,32 @@ def split_gcs_uri(uri: str) -> tuple[str, str]:
 def download_from_gcs(uri: str) -> bytes:
   bucket, path = split_gcs_uri(uri)
   try:
-    return storage.Client().bucket(bucket).blob(path).download_as_bytes()
+    return gcs_client().bucket(bucket).blob(path).download_as_bytes()
   except google_exceptions.NotFound:
-    raise HTTPException(status_code=404, detail=f"Not found: {uri}")
+    raise HTTPException(status_code=404, detail=f"Not found: {uri}") from None
   except google_exceptions.Forbidden:
-    raise HTTPException(status_code=403, detail=f"No access to {uri}")
+    raise HTTPException(status_code=403, detail=f"No access to {uri}") from None
 
 
 def read_mixture(audio_file) -> torch.Tensor:
-  """Decode an audio file (bytes or file object) to mono 8 kHz."""
+  """Decode an audio file (bytes or file object) to mono 8 kHz.
+
+  The duration is checked before decoding: a recording that is too long is
+  refused without being decoded first.
+  """
   if isinstance(audio_file, bytes):
     audio_file = io.BytesIO(audio_file)
-  try:
-    audio, sample_rate = sf.read(audio_file, dtype="float32", always_2d=True)
-  except sf.LibsndfileError:
-    raise HTTPException(status_code=400, detail="Unreadable audio file.")
-  mixture = torch.from_numpy(to_mono_8k(audio, sample_rate))
-
   max_seconds = env_int("PREDICT_MAX_SECONDS", 14400)
-  if len(mixture) > max_seconds * SAMPLE_RATE:
-    raise HTTPException(status_code=413, detail=f"Audio is longer than {max_seconds} seconds.")
+  try:
+    with sf.SoundFile(audio_file) as sound:
+      if sound.frames > max_seconds * sound.samplerate:
+        raise HTTPException(status_code=413, detail=f"Audio is longer than {max_seconds} seconds.")
+      audio = sound.read(dtype="float32", always_2d=True)
+      sample_rate = sound.samplerate
+  except sf.LibsndfileError:
+    raise HTTPException(status_code=400, detail="Unreadable audio file.") from None
+
+  mixture = torch.from_numpy(to_mono_8k(audio, sample_rate))
   if len(mixture) == 0 or mixture.std() == 0:
     raise HTTPException(status_code=400, detail="Audio is empty or silent.")
   return mixture
@@ -86,7 +99,7 @@ def to_zip(files: dict[str, bytes]) -> bytes:
 def upload_to_gcs(files: dict[str, bytes], folder_uri: str) -> dict[str, str]:
   """Write the files into gs://bucket/folder/ and return their URIs."""
   bucket_name, folder = split_gcs_uri(folder_uri.rstrip("/") + "/")
-  bucket = storage.Client().bucket(bucket_name)
+  bucket = gcs_client().bucket(bucket_name)
   uris = {}
   for name, data in files.items():
     bucket.blob(folder + name).upload_from_string(data, content_type="audio/wav")

@@ -1,139 +1,91 @@
+"""Write the mixture of each conversation, speaker_ab.flac = (a + b) / 2, next to its tracks.
+
+    uv run python scripts/fuse_speakers.py [--workers 6]
+
+Works on gs://$GCS_BUCKET_NAME/data/<conversation>/. Conversations that
+already have a speaker_ab.flac are skipped. Training doesn't need these files:
+it builds the mixture on the fly from the two tracks.
+"""
+
+import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+import sys
 import tempfile
-from google.cloud import storage
-from requests.adapters import HTTPAdapter
+
 import soundfile as sf
 
-PROJECT_ID = "sonara-515905"
-BUCKET_NAME = "my_sonara_bucket"
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from src.sonara.config import env_required, gcp_project_id  # noqa: E402
+from src.sonara.training.data import open_bucket  # noqa: E402
+
 PREFIX = "data/"
 OUT_FILENAME = "speaker_ab.flac"
-BLOCK_SECONDS = 60
-MAX_WORKERS = 6
+BLOCK_SECONDS = 60  # audio processed at once, to keep memory low on long conversations
 
 
-def build_client() -> storage.Client:
-  client = storage.Client(project=PROJECT_ID)
-  client._http.mount(
-      "https://", HTTPAdapter(pool_connections=MAX_WORKERS, pool_maxsize=MAX_WORKERS)
-  )
-  return client
+def fuse(bucket, conv_prefix: str) -> None:
+  """Download both tracks of a conversation, mix them block by block, upload the mixture."""
+  with tempfile.TemporaryDirectory() as tmp:
+    tmp_dir = Path(tmp)
+    for track in ("speaker_a.flac", "speaker_b.flac"):
+      bucket.blob(conv_prefix + track).download_to_filename(str(tmp_dir / track))
 
-
-def list_existing_blobs(client: storage.Client, bucket: storage.Bucket, prefix: str) -> set[str]:
-  return {
-      b.name
-      for b in client.list_blobs(bucket, prefix=prefix)
-      if not b.name.endswith("/")
-  }
-
-
-def fuse_one_conversation(
-    conv_prefix: str,
-    existing_blobs: set[str],
-    out_filename: str,
-    block_seconds: int,
-) -> str:
-  dst_name = f"{conv_prefix}{out_filename}"
-  if dst_name in existing_blobs:
-    return "SKIP"
-
-  a_name = f"{conv_prefix}speaker_a.flac"
-  b_name = f"{conv_prefix}speaker_b.flac"
-  if a_name not in existing_blobs or b_name not in existing_blobs:
-    return "MISSING"
-
-  client = build_client()
-  bucket = client.bucket(BUCKET_NAME)
-
-  with tempfile.TemporaryDirectory() as tmp_dir:
-    tmp_path = Path(tmp_dir)
-    local_a = tmp_path / "speaker_a.flac"
-    local_b = tmp_path / "speaker_b.flac"
-    local_out = tmp_path / out_filename
-
-    bucket.blob(a_name).download_to_filename(str(local_a))
-    bucket.blob(b_name).download_to_filename(str(local_b))
-
+    out = tmp_dir / OUT_FILENAME
     with (
-        sf.SoundFile(local_a) as fa,
-        sf.SoundFile(local_b) as fb,
-        sf.SoundFile(
-            local_out,
-            mode="w",
-            samplerate=fa.samplerate,
-            channels=1,
-            subtype="PCM_24",
-        ) as fo,
+        sf.SoundFile(tmp_dir / "speaker_a.flac") as a,
+        sf.SoundFile(tmp_dir / "speaker_b.flac") as b,
+        sf.SoundFile(out, mode="w", samplerate=a.samplerate, channels=1, subtype="PCM_24") as mixture,
     ):
-      length = min(len(fa), len(fb))
-      block_frames = block_seconds * fa.samplerate
+      length = min(len(a), len(b))
+      block = BLOCK_SECONDS * a.samplerate
+      for start in range(0, length, block):
+        frames = min(block, length - start)
+        track_a = a.read(frames, dtype="float32", always_2d=True).mean(axis=1)
+        track_b = b.read(frames, dtype="float32", always_2d=True).mean(axis=1)
+        mixture.write((track_a + track_b) / 2.0)
 
-      for start in range(0, length, block_frames):
-        n_frames = min(block_frames, length - start)
-        sig_a = fa.read(n_frames, dtype="float32", always_2d=True).mean(axis=1)
-        sig_b = fb.read(n_frames, dtype="float32", always_2d=True).mean(axis=1)
-        fo.write((sig_a + sig_b) / 2.0)
-
-    bucket.blob(dst_name).upload_from_filename(
-        str(local_out), content_type="audio/flac"
-    )
-
-  return "OK"
+    bucket.blob(conv_prefix + OUT_FILENAME).upload_from_filename(str(out), content_type="audio/flac")
 
 
 def main() -> None:
-  client = build_client()
-  bucket = client.bucket(BUCKET_NAME)
+  parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser.add_argument("--workers", type=int, default=6)
+  args = parser.parse_args()
 
-  existing_blobs = list_existing_blobs(client, bucket, PREFIX)
-  conv_prefixes = sorted({
-      "/".join(name.split("/")[:2]) + "/"
-      for name in existing_blobs
-      if name.startswith(PREFIX) and len(name.split("/")) >= 3
-  })
+  bucket = open_bucket(env_required("GCS_BUCKET_NAME"), gcp_project_id())
+  blobs = {blob.name for blob in bucket.list_blobs(prefix=PREFIX) if not blob.name.endswith("/")}
+  # data/<conversation>/<file> -> data/<conversation>/
+  conv_prefixes = sorted({"/".join(name.split("/")[:2]) + "/" for name in blobs if name.count("/") >= 2})
 
-  total = len(conv_prefixes)
+  todo, skipped, missing = [], 0, 0
+  for conv_prefix in conv_prefixes:
+    if conv_prefix + OUT_FILENAME in blobs:
+      skipped += 1
+    elif {conv_prefix + "speaker_a.flac", conv_prefix + "speaker_b.flac"} <= blobs:
+      todo.append(conv_prefix)
+    else:
+      missing += 1
   print(
-      f"Conversations détectées sous {PREFIX} : {total} (workers={MAX_WORKERS})",
+      f"{len(conv_prefixes)} conversations under {PREFIX}: {len(todo)} to fuse, "
+      f"{skipped} already done, {missing} without both tracks",
       flush=True,
   )
-  if total == 0:
-    return
 
-  ok = skip = miss = err = 0
-  with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-    futures = {
-        pool.submit(
-            fuse_one_conversation,
-            conv_prefix,
-            existing_blobs,
-            OUT_FILENAME,
-            BLOCK_SECONDS,
-        ): conv_prefix
-        for conv_prefix in conv_prefixes
-    }
-
-    for idx, fut in enumerate(as_completed(futures), start=1):
-      conv_prefix = futures[fut]
+  fused = errors = 0
+  with ThreadPoolExecutor(max_workers=args.workers) as pool:
+    futures = {pool.submit(fuse, bucket, conv_prefix): conv_prefix for conv_prefix in todo}
+    for done_count, future in enumerate(as_completed(futures), start=1):
       try:
-        status = fut.result()
-        if status == "OK":
-          ok += 1
-        elif status == "SKIP":
-          skip += 1
-        elif status == "MISSING":
-          miss += 1
-      except Exception as exc:
-        err += 1
-        print(f"ERR [{conv_prefix}]: {exc}", flush=True)
-
-      if idx % 100 == 0 or idx == total:
-        print(
-            f"[{idx}/{total}] ok={ok} skip={skip} miss={miss} err={err}",
-            flush=True,
-        )
+        future.result()
+        fused += 1
+      except Exception as error:  # report it and go on with the other conversations
+        errors += 1
+        print(f"ERROR {futures[future]}: {error}", flush=True)
+      if done_count % 100 == 0 or done_count == len(todo):
+        print(f"[{done_count}/{len(todo)}] fused={fused} errors={errors}", flush=True)
 
 
 if __name__ == "__main__":

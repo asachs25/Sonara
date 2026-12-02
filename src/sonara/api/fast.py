@@ -38,7 +38,7 @@ app = FastAPI(title="Sonara API", lifespan=lifespan)
 
 @app.get("/")
 def root():
-  return {"greeting": "hello, this is a project from Heru and the French Guy"}
+  return {"greeting": "Hello, this is Sonara Project !"}
 
 
 @app.post("/predict")

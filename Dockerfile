@@ -1,3 +1,5 @@
+# One image for both the API (default command) and the training job
+# (`make job_deploy` overrides the command).
 FROM python:3.12-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -6,10 +8,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_NO_DEV=1 \
     PATH="/app/.venv/bin:$PATH"
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+# Pinned: same uv as the one that wrote uv.lock.
+COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /uvx /bin/
 
 WORKDIR /app
 
+# Dependencies first, so that a code change doesn't reinstall them.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-install-project
@@ -17,7 +21,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY README.md ./
 COPY src ./src
 COPY models ./models
-COPY data/ ./data/
+# The training job reads the train/val/test split of the conversations.
+COPY data/conversation_splits.csv ./data/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-editable

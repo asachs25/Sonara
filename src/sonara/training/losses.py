@@ -132,9 +132,7 @@ def conversation_loss(
 
     speech = masked_si_sdr(predictions, target, active).clamp_max(snr_max_db)
     overlap = masked_si_sdr(predictions, target, regions.overlap).clamp_max(snr_max_db)
-    level = (
-        energy_ratio_db(predictions, target, active, floor_db=-200.0).abs()
-    )
+    level = energy_ratio_db(predictions, target, active, floor_db=-200.0).abs()
     leak = energy_ratio_db(predictions, target.flip(1), other_alone, -snr_max_db)
     noise = energy_ratio_db(predictions - target, mixtures, regions.nobody, -snr_max_db)
 

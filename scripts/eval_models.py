@@ -3,8 +3,8 @@
     uv run python scripts/eval_models.py models/dprnn_v10_e29.pth models/dprnn_v11_best.pth
     uv run python scripts/eval_models.py models/*.pth --augmented   # noisy, reverberant mixtures
 
-Snippets come from the "val" conversations in new_flac/ (the same ones for
-every model, fixed seed). Each model runs exactly like in the API (see
+Snippets come from the "val" conversations in LOCAL_DATA_DIR (new_flac/ by
+default; the same snippets for every model, fixed seed). Each model runs exactly like in the API (see
 model.separate) and is scored with the training metrics (losses.py). The
 first --n-audio examples are written to --out/exNN/ (mixture, references and
 each model's outputs).
@@ -25,12 +25,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from src.sonara.audio import SAMPLE_RATE, to_mono_8k  # noqa: E402
+from src.sonara.config import env_str  # noqa: E402
 from src.sonara.model import load_model, separate  # noqa: E402
 from src.sonara.training.augment import RoomAugment  # noqa: E402
 from src.sonara.training.losses import conversation_metrics  # noqa: E402
 
 SPLITS_CSV = ROOT / "data" / "conversation_splits.csv"
-AUDIO_DIR = ROOT / "new_flac"
+AUDIO_DIR = ROOT / env_str("LOCAL_DATA_DIR", "new_flac")
 SNIPPET_SECONDS = 8
 SNIPPETS_PER_CONVERSATION = 3
 MIN_RMS = 1e-3  # skip snippets where one of the two people is (almost) silent
@@ -91,7 +92,9 @@ def main() -> None:
   generator = torch.Generator().manual_seed(1)
   scores = {name: {metric: [] for metric in METRICS} for name in models}
 
+  examples = 0
   for index, tracks in enumerate(val_snippets(args.max_examples)):
+    examples = index + 1
     if args.augmented:
       mixture, targets = augment(tracks[None], generator)
       mixture, targets = mixture[0, 0], targets[0]
@@ -117,14 +120,16 @@ def main() -> None:
         for k, output in enumerate(outputs):
           sf.write(example_dir / f"{name}_est{k}.wav", output.numpy(), SAMPLE_RATE)
 
-    if (index + 1) % 20 == 0:
-      print(f"  {index + 1} examples")
+    if examples % 20 == 0:
+      print(f"  {examples} examples")
 
+  if examples == 0:
+    sys.exit(f"No usable val snippet found in {AUDIO_DIR}.")
   summary = {
       name: {metric: float(np.mean(values)) if values else None for metric, values in model_scores.items()}
       for name, model_scores in scores.items()
   }
-  print(f"\n{index + 1} {'augmented ' if args.augmented else ''}val snippets (dB)")
+  print(f"\n{examples} {'augmented ' if args.augmented else ''}val snippets (dB)")
   print(f"{'model':<24}" + "".join(f"{metric:>17}" for metric in METRICS))
   for name, row in summary.items():
     print(f"{name:<24}" + "".join(f"{row[m]:>17.2f}" if row[m] is not None else f"{'-':>17}" for m in METRICS))

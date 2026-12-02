@@ -3,6 +3,14 @@ SERVICE_NAME ?= sonara-api
 run-api:
 	uvicorn src.sonara.api.fast:app --reload
 
+# Train on this machine with the settings of .env (CPU or local GPU).
+train_local:
+	uv run python -m src.sonara.training.run
+
+# Compare models on the same val snippets: make eval_models MODELS="models/a.pth models/b.pth"
+eval_models:
+	uv run python scripts/eval_models.py $(MODELS)
+
 docker_image_name:
 	@echo $(GAR_IMAGE_NAME)
 

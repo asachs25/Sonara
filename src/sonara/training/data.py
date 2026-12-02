@@ -14,6 +14,7 @@ import random
 import shutil
 import time
 
+from google.api_core.exceptions import NotFound
 from google.cloud import storage
 import pandas as pd
 from requests.adapters import HTTPAdapter
@@ -114,16 +115,16 @@ class ConversationCache:
       shutil.rmtree(self.cache_dir / conv_id, ignore_errors=True)
 
   def _download(self, blob_name: str, dest: Path) -> None:
-    blob = self.bucket.blob(blob_name)
-    if not blob.exists():
-      raise FileNotFoundError(f"Blob not found: gs://{self.bucket.name}/{blob_name}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     raw = dest.with_suffix(".raw.tmp")
     converted = dest.with_suffix(".8k.tmp")
     try:
-      blob.download_to_filename(str(raw))
+      # No exists() check first: it would cost one more request per file.
+      self.bucket.blob(blob_name).download_to_filename(str(raw))
       convert_flac_to_8k(raw, converted)
       converted.replace(dest)
+    except NotFound:
+      raise FileNotFoundError(f"Blob not found: gs://{self.bucket.name}/{blob_name}") from None
     finally:
       raw.unlink(missing_ok=True)
       converted.unlink(missing_ok=True)
@@ -184,6 +185,20 @@ def load_snippets(
   return snippets
 
 
+def group_into_chunks(counts: dict[str, int], max_snippets: int) -> list[dict[str, int]]:
+  """Consecutive conversations, grouped so that a group holds at most
+  `max_snippets` snippets (a longer conversation gets a group of its own)."""
+  chunks: list[dict[str, int]] = [{}]
+  size = 0
+  for conv_id, count in counts.items():
+    if chunks[-1] and size + count > max_snippets:
+      chunks.append({})
+      size = 0
+    chunks[-1][conv_id] = count
+    size += count
+  return chunks
+
+
 def iter_chunks(
     cache: ConversationCache,
     counts: dict[str, int],
@@ -197,12 +212,7 @@ def iter_chunks(
   The next chunk is read from disk in a background thread while the current
   one is used; `timer["waiting_for_data"]` adds up the time spent waiting.
   """
-  chunks: list[dict[str, int]] = [{}]
-  for conv_id, count in counts.items():
-    if chunks[-1] and sum(chunks[-1].values()) + count > max_snippets:
-      chunks.append({})
-    chunks[-1][conv_id] = count
-
+  chunks = group_into_chunks(counts, max_snippets)
   with ThreadPoolExecutor(max_workers=1) as pool:
     next_chunk = pool.submit(load_snippets, cache, chunks[0], snippet_duration)
     for index in range(len(chunks)):

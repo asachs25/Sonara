@@ -1,34 +1,36 @@
 [project]
 name = "sonara"
 version = "0.1.0"
-description = "Add your description here"
+description = "Separate the two people of a recorded conversation (DPRNN-TasNet)."
 readme = "README.md"
 authors = [
     { name = "Annette Sachs", email = "asachs25@icloud.com" }
 ]
 requires-python = ">=3.12"
+# What the API and the training job need (installed in the Docker image).
 dependencies = [
     "asteroid>=0.7.0",
     "fastapi>=0.165.0",
-    "google>=3.0.0",
     "google-cloud-storage>=3.17.2",
-    "ipykernel>=7.4.0",
-    "librosa>=1.0.1",
-    "matplotlib>=3.11.2",
     "numpy>=2.5.5",
     "pandas>=3.1.1",
-    "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
     "python-multipart>=0.0.34",
     "scipy>=1.18.1",
     "soundfile>=0.14.0",
     "torch>=2.15.0",
-    "tqdm>=4.70.1",
     "uvicorn>=0.54.0",
 ]
 
-[project.scripts]
-sonara = "sonara:main"
+[dependency-groups]
+# Notebooks and data-preparation scripts only: `uv sync` installs them
+# locally, the Docker image doesn't (UV_NO_DEV=1).
+dev = [
+    "ipykernel>=7.4.0",
+    "librosa>=1.0.1",
+    "matplotlib>=3.11.2",
+    "tqdm>=4.70.1",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]

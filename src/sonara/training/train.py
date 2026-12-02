@@ -130,23 +130,29 @@ def train_one_epoch(
 
 
 class Scores:
-  """Loss and metrics averaged over an evaluation."""
+  """Loss and metrics averaged over an evaluation.
+
+  Everything stays on the GPU until `summary()`, so the evaluation doesn't wait
+  for the GPU after every batch.
+  """
 
   def __init__(self) -> None:
-    self.loss_sum = 0.0
+    self.loss_sum = torch.zeros((), dtype=torch.float64)
     self.items = 0
-    self.values: dict[str, list[float]] = {}
+    self.values: dict[str, list[torch.Tensor]] = {}  # per-snippet values, NaN = n/a
 
   def add(self, loss, predictions, targets, mixtures) -> None:
-    self.loss_sum += loss.item() * len(targets)
+    self.loss_sum = self.loss_sum.to(loss.device) + loss.detach().double() * len(targets)
     self.items += len(targets)
     for name, values in conversation_metrics(predictions, targets, mixtures).items():
-      self.values.setdefault(name, []).extend(values[~values.isnan()].tolist())
+      self.values.setdefault(name, []).append(values.detach())
 
   def summary(self) -> dict[str, float]:
-    means = {name: float(np.mean(v)) if v else float("nan") for name, v in self.values.items()}
+    means = {
+        name: torch.cat(values).double().nanmean().item() for name, values in self.values.items()
+    }
     means["si_sdri"] = (means["si_sdri_best"] + means["si_sdri_worst"]) / 2.0
-    means["loss"] = self.loss_sum / max(1, self.items)
+    means["loss"] = self.loss_sum.item() / max(1, self.items)
     return means
 
 
@@ -190,25 +196,29 @@ def describe_all(results: dict[str, dict[str, float]]) -> str:
   )
 
 
-def train(
+def pick_device() -> tuple[torch.device, str | None]:
+  """The GPU when there is one (and its name), else the CPU."""
+  if not torch.cuda.is_available():
+    return torch.device("cpu"), None
+  torch.set_float32_matmul_precision("high")
+  # The snippets always have the same length: let cuDNN pick its fastest kernels once.
+  torch.backends.cudnn.benchmark = True
+  return torch.device("cuda"), torch.cuda.get_device_name(0)
+
+
+def prepare_data(
     config: TrainConfig,
     bucket_name: str,
-    project_id: str | None = None,
-    splits_csv: Path = Path("data/conversation_splits.csv"),
-    data_prefix: str = "data/",
-    cache_dir: Path = Path("/tmp/sonara_cache"),
-    out_dir: Path = Path("checkpoints"),
-    on_best_checkpoint: OnBestCheckpoint | None = None,
-) -> dict:
-  """Train, keep the checkpoint with the best val loss, score it on the test split."""
-  set_seed(config.seed)
-  device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-  gpu = torch.cuda.get_device_name(0) if device.type == "cuda" else None
-  if device.type == "cuda":
-    torch.set_float32_matmul_precision("high")
-  log(f"[sonara] {config} device={device} gpu={gpu}")
+    project_id: str | None,
+    splits_csv: Path,
+    data_prefix: str,
+    cache_dir: Path,
+) -> tuple[ConversationCache, dict[str, list[str]], dict[str, dict[str, int]]]:
+  """Download every split once and count its snippets.
 
-  # Data: download every split once, and count its snippets.
+  Returns the cache, the conversations of each split, and the number of
+  snippets of each of their conversations.
+  """
   bucket = open_bucket(bucket_name, project_id)
   conversations = sample_conversations(
       read_splits(splits_csv, bucket), config.data_fraction, config.seed
@@ -221,22 +231,54 @@ def train(
     counts[split] = count_snippets(cache, conversations[split], config.snippet_duration)
   totals = {split: sum(c.values()) for split, c in counts.items()}
   log(f"[sonara] snippets {totals} | cache={cache.size_bytes() / 1024**3:.2f} GiB")
+  return cache, conversations, counts
 
-  # Model and optimizer.
-  model = build_model(**MODEL_SIZES[config.model_size])
-  if config.init_checkpoint:
-    load_weights(model, config.init_checkpoint, project_id, cache_dir)
-  model = model.to(device)
-  step = Step(model, config, device)
+
+def build_optimizer(
+    model: nn.Module, config: TrainConfig
+) -> tuple[
+    torch.optim.Optimizer,
+    torch.optim.lr_scheduler.LambdaLR | None,
+    torch.optim.lr_scheduler.ReduceLROnPlateau,
+]:
+  """Adam(W), a linear warmup over the first steps (stepped every batch), then
+  the LR is halved when the val loss stalls for 2 epochs (stepped every epoch)."""
   optimizer_class = torch.optim.AdamW if config.optimizer == "adamw" else torch.optim.Adam
   optimizer = optimizer_class(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
-  # Linear warmup over the first steps, then the LR is halved when the val loss stalls.
   warmup = None
   if config.warmup_steps > 0:
     warmup = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda i: min(1.0, (i + 1) / config.warmup_steps)
     )
   on_plateau = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=2)
+  return optimizer, warmup, on_plateau
+
+
+def train(
+    config: TrainConfig,
+    bucket_name: str,
+    project_id: str | None = None,
+    splits_csv: Path = Path("data/conversation_splits.csv"),
+    data_prefix: str = "data/",
+    cache_dir: Path = Path("/tmp/sonara_cache"),
+    out_dir: Path = Path("checkpoints"),
+    on_best_checkpoint: OnBestCheckpoint | None = None,
+) -> dict:
+  """Train, keep the checkpoint with the best val loss, score it on the test split."""
+  set_seed(config.seed)
+  device, gpu = pick_device()
+  log(f"[sonara] {config} device={device} gpu={gpu}")
+
+  cache, conversations, counts = prepare_data(
+      config, bucket_name, project_id, splits_csv, data_prefix, cache_dir
+  )
+
+  model = build_model(**MODEL_SIZES[config.model_size])
+  if config.init_checkpoint:
+    load_weights(model, config.init_checkpoint, project_id, cache_dir)
+  model = model.to(device)
+  step = Step(model, config, device)
+  optimizer, warmup, on_plateau = build_optimizer(model, config)
   train_generator = torch.Generator(device=device).manual_seed(config.seed)
 
   # With augmentation, the checkpoint is chosen on the augmented val mixtures
@@ -257,6 +299,8 @@ def train(
       started = time.perf_counter()
       timer: dict[str, float] = {}
 
+      # A new order of the conversations at every epoch (the snippets of a
+      # chunk are shuffled again by the DataLoader).
       train_ids = list(counts["train"])
       random.Random(config.seed + epoch).shuffle(train_ids)
       train_loss = train_one_epoch(
@@ -295,6 +339,8 @@ def train(
         log(f"[sonara] early stopping at epoch {epoch} (no improvement for {config.patience} epochs)")
         break
 
+    if not checkpoint.is_file():
+      raise RuntimeError("The val loss never improved (NaN?): there is no checkpoint to test.")
     model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
     test = evaluate(step, cache, counts["test"], {})
   finally:
@@ -308,7 +354,7 @@ def train(
       "device": str(device),
       "gpu": gpu,
       "conversations": {split: len(ids) for split, ids in conversations.items()},
-      "snippets": totals,
+      "snippets": {split: sum(c.values()) for split, c in counts.items()},
       "epochs_run": epochs_run,
       "best_val_loss": round(best_val_loss, 6),
       "selected_on": selection,
