@@ -1,85 +1,78 @@
-"""Dataset access: download conversations from GCS, cache them, build tensors."""
+"""Training data: conversations on GCS, cached locally, cut into snippets.
 
-from collections import defaultdict
+Each conversation has one track per person (speaker_a.flac, speaker_b.flac).
+A snippet holds both tracks, halved, shape (2, time); the mixture the model
+hears is their sum, (a + b) / 2.
+"""
+
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import os
 from pathlib import Path
 import random
 import shutil
+import time
 
+from google.api_core.exceptions import NotFound
 from google.cloud import storage
 import pandas as pd
 from requests.adapters import HTTPAdapter
 import soundfile as sf
 import torch
-from torch.utils.data import TensorDataset
+from torch.utils.data import Dataset
 
 from src.sonara.audio import SAMPLE_RATE, convert_flac_to_8k, read_audio
+from src.sonara.config import env_str
 
-# Order matters: mixture first, then the two speakers.
-AUDIO_FILENAMES = ("speaker_ab.flac", "speaker_a.flac", "speaker_b.flac")
+TRACKS = ("speaker_a.flac", "speaker_b.flac")
 SPLITS = ("train", "val", "test")
+DOWNLOAD_WORKERS = 8
+DOWNLOAD_BATCH = 25  # conversations downloaded at once when counting snippets
 
 
-def open_bucket(
-    bucket_name: str, project_id: str | None = None, workers: int = 8
-) -> storage.Bucket:
+def open_bucket(bucket_name: str, project_id: str | None = None) -> storage.Bucket:
   client = storage.Client(project=project_id)
   # Allow as many parallel connections as download threads.
-  client._http.mount(
-      "https://", HTTPAdapter(pool_connections=workers, pool_maxsize=workers)
-  )
+  adapter = HTTPAdapter(pool_connections=DOWNLOAD_WORKERS, pool_maxsize=DOWNLOAD_WORKERS)
+  client._http.mount("https://", adapter)
   return client.bucket(bucket_name)
 
 
-def ensure_splits_csv(
-    local_path: Path,
-    bucket_name: str,
-    project_id: str | None = None,
-    blob_name: str | None = None,
-) -> Path:
-  """Return the splits CSV, downloading it from GCS if it is not on disk."""
-  if local_path.is_file():
-    return local_path
-
-  blob_name = blob_name or os.getenv(
-      "GCS_SPLITS_BLOB_NAME", "splits/conversation_splits.csv"
-  )
-  blob = storage.Client(project=project_id).bucket(bucket_name).blob(blob_name)
-  if not blob.exists():
-    raise FileNotFoundError(
-        f"Splits CSV not found locally ({local_path}) nor on GCS "
-        f"(gs://{bucket_name}/{blob_name})."
-    )
-  local_path.parent.mkdir(parents=True, exist_ok=True)
-  blob.download_to_filename(str(local_path))
-  return local_path
+def read_splits(local_path: Path, bucket: storage.Bucket) -> pd.DataFrame:
+  """The conversation_id -> split table, downloaded from GCS if not on disk."""
+  if not local_path.is_file():
+    blob_name = env_str("GCS_SPLITS_BLOB_NAME", "splits/conversation_splits.csv")
+    blob = bucket.blob(blob_name)
+    if not blob.exists():
+      raise FileNotFoundError(
+          f"Splits CSV not found locally ({local_path}) nor at gs://{bucket.name}/{blob_name}"
+      )
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    blob.download_to_filename(str(local_path))
+  return pd.read_csv(local_path)
 
 
-def sample_conversation_ids(
+def sample_conversations(
     splits: pd.DataFrame, fraction: float, seed: int
 ) -> dict[str, list[str]]:
-  """Pick a random `fraction` of the conversations of each split."""
-  if not 0.0 < fraction <= 1.0:
-    raise ValueError("fraction must be in (0, 1].")
-
+  """A random `fraction` of the conversations of each split."""
   rng = random.Random(seed)
   sampled = {}
   for split in SPLITS:
-    ids = sorted(
-        splits.loc[splits["split"] == split, "conversation_id"]
-        .astype(str)
-        .str.strip()
-        .unique()
-    )
+    ids = splits.loc[splits["split"] == split, "conversation_id"].astype(str).str.strip()
+    ids = sorted(ids.unique())
     count = max(1, int(len(ids) * fraction)) if ids else 0
     sampled[split] = sorted(rng.sample(ids, count))
   return sampled
 
 
 class ConversationCache:
-  """Local copy of the GCS conversations, stored as 8 kHz mono FLAC files."""
+  """Local copy of the conversations, as 8 kHz mono FLAC files.
+
+  With `max_bytes`, the least recently used conversations are deleted when the
+  cache grows too big.
+  """
 
   def __init__(
       self,
@@ -87,151 +80,225 @@ class ConversationCache:
       data_prefix: str,
       cache_dir: Path,
       max_bytes: int | None = None,
-      workers: int = 8,
   ):
     self.bucket = bucket
-    self.data_prefix = data_prefix.rstrip("/")
+    self.data_prefix = data_prefix.strip("/")
     self.cache_dir = cache_dir
     self.max_bytes = max_bytes
-    self.workers = workers
     cache_dir.mkdir(parents=True, exist_ok=True)
 
   def size_bytes(self) -> int:
     return sum(p.stat().st_size for p in self.cache_dir.rglob("*") if p.is_file())
 
-  def fetch(self, conv_ids: list[str]) -> dict[str, dict[str, Path]]:
-    """Make sure the given conversations are cached and return their file paths."""
-    paths: dict[str, dict[str, Path]] = defaultdict(dict)
-    to_download: list[tuple[str, Path]] = []
-
+  def fetch(self, conv_ids: list[str]) -> dict[str, list[Path]]:
+    """Make sure the conversations are cached; returns the paths of their tracks."""
+    paths = {}
+    missing = []
     for conv_id in conv_ids:
       conv_dir = self.cache_dir / conv_id
       if conv_dir.exists():
-        os.utime(conv_dir, None)
-      for filename in AUDIO_FILENAMES:
-        local_path = conv_dir / filename
-        paths[conv_id][filename] = local_path
-        if not local_path.exists():
-          to_download.append((f"{self.data_prefix}/{conv_id}/{filename}", local_path))
+        os.utime(conv_dir)  # mark as recently used
+      paths[conv_id] = [conv_dir / track for track in TRACKS]
+      missing += [
+          (f"{self.data_prefix}/{conv_id}/{path.name}", path)
+          for path in paths[conv_id]
+          if not path.exists()
+      ]
 
-    if to_download:
-      self._evict_if_needed(keep=set(conv_ids))
-      with ThreadPoolExecutor(max_workers=self.workers) as pool:
-        # list() re-raises the first download error.
-        list(pool.map(lambda item: self._download(*item), to_download))
-
+    if missing:
+      self._evict(keep=set(conv_ids))
+      with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+        list(pool.map(lambda item: self._download(*item), missing))  # re-raises errors
     return paths
 
   def clear(self, conv_ids: list[str]) -> None:
     for conv_id in conv_ids:
       shutil.rmtree(self.cache_dir / conv_id, ignore_errors=True)
-    gc.collect()
 
   def _download(self, blob_name: str, dest: Path) -> None:
-    blob = self.bucket.blob(blob_name)
-    if not blob.exists():
-      raise FileNotFoundError(f"Blob not found: gs://{self.bucket.name}/{blob_name}")
-
     dest.parent.mkdir(parents=True, exist_ok=True)
-    raw_tmp = dest.with_suffix(".raw.flac.tmp")
-    converted_tmp = dest.with_suffix(".8k.flac.tmp")
+    raw = dest.with_suffix(".raw.tmp")
+    converted = dest.with_suffix(".8k.tmp")
     try:
-      blob.download_to_filename(str(raw_tmp))
-      convert_flac_to_8k(raw_tmp, converted_tmp)
-      converted_tmp.replace(dest)
+      # No exists() check first: it would cost one more request per file.
+      self.bucket.blob(blob_name).download_to_filename(str(raw))
+      convert_flac_to_8k(raw, converted)
+      converted.replace(dest)
+    except NotFound:
+      raise FileNotFoundError(f"Blob not found: gs://{self.bucket.name}/{blob_name}") from None
     finally:
-      raw_tmp.unlink(missing_ok=True)
-      converted_tmp.unlink(missing_ok=True)
+      raw.unlink(missing_ok=True)
+      converted.unlink(missing_ok=True)
 
-  def _evict_if_needed(self, keep: set[str]) -> None:
-    """Delete the least recently used conversations once the cache is too big."""
+  def _evict(self, keep: set[str]) -> None:
     if not self.max_bytes:
       return
     total = self.size_bytes()
     if total <= self.max_bytes:
       return
-
-    target = int(self.max_bytes * 0.85)
-    candidates = [
-        p for p in self.cache_dir.iterdir() if p.is_dir() and p.name not in keep
-    ]
-    candidates.sort(key=lambda p: p.stat().st_mtime)
-    for conv_dir in candidates:
-      if total <= target:
+    conv_dirs = [p for p in self.cache_dir.iterdir() if p.is_dir() and p.name not in keep]
+    for conv_dir in sorted(conv_dirs, key=lambda p: p.stat().st_mtime):
+      if total <= self.max_bytes * 0.85:
         break
       total -= sum(f.stat().st_size for f in conv_dir.rglob("*") if f.is_file())
       shutil.rmtree(conv_dir, ignore_errors=True)
 
 
-def _snippet_count(paths: list[Path], snippet_duration: int) -> int:
+def snippet_count(paths: list[Path], snippet_duration: int) -> int:
   """Number of full snippets in a conversation (0 if it is unusable)."""
-  if not all(p.is_file() for p in paths):
+  if not all(path.is_file() for path in paths):
     return 0
-  infos = [sf.info(p) for p in paths]
-  sample_rate = infos[0].samplerate
-  if any(info.samplerate != sample_rate for info in infos):
+  infos = [sf.info(path) for path in paths]
+  if any(info.samplerate != SAMPLE_RATE for info in infos):
     return 0
-  return min(info.frames for info in infos) // (snippet_duration * sample_rate)
+  return min(info.frames for info in infos) // (snippet_duration * SAMPLE_RATE)
 
 
 def count_snippets(
-    conv_ids: list[str],
-    cached: dict[str, dict[str, Path]],
-    snippet_duration: int,
+    cache: ConversationCache, conv_ids: list[str], snippet_duration: int
 ) -> dict[str, int]:
-  """Snippets per conversation, leaving out conversations without any."""
+  """Download a split and count the snippets of each conversation (skipping
+  conversations without any)."""
   counts = {}
-  for conv_id in conv_ids:
-    paths = [cached[conv_id][name] for name in AUDIO_FILENAMES]
-    count = _snippet_count(paths, snippet_duration)
-    if count > 0:
-      counts[conv_id] = count
+  for start in range(0, len(conv_ids), DOWNLOAD_BATCH):
+    batch = conv_ids[start : start + DOWNLOAD_BATCH]
+    for conv_id, paths in cache.fetch(batch).items():
+      if count := snippet_count(paths, snippet_duration):
+        counts[conv_id] = count
+  if not counts:
+    raise RuntimeError("No valid snippet found for this split.")
   return counts
 
 
-def build_dataset(
-    conv_ids: list[str],
-    cached: dict[str, dict[str, Path]],
-    snippet_duration: int,
-) -> TensorDataset:
-  """Load conversations into memory as (mixture, [speaker_a, speaker_b]) snippets."""
-  snippet_size = SAMPLE_RATE * snippet_duration
-  counts = count_snippets(conv_ids, cached, snippet_duration)
-  if not counts:
-    raise RuntimeError("No valid snippet found for this split.")
-
-  audio = torch.empty((sum(counts.values()), 3, snippet_size), dtype=torch.float32)
+def load_snippets(
+    cache: ConversationCache, counts: dict[str, int], snippet_duration: int
+) -> torch.Tensor:
+  """Load conversations into memory as snippets of shape (snippets, 2, time)."""
+  size = SAMPLE_RATE * snippet_duration
+  snippets = torch.empty((sum(counts.values()), 2, size))
   start = 0
-  for conv_id, n_snippets in counts.items():
-    stop = start + n_snippets
-    for channel, filename in enumerate(AUDIO_FILENAMES):
-      signal = read_audio(cached[conv_id][filename], frames=n_snippets * snippet_size)
-      signal = signal[: n_snippets * snippet_size].reshape(n_snippets, snippet_size)
-      if channel > 0:
-        # The mixture is (a + b) / 2, so the targets must be halved as well.
-        signal = signal / 2.0
-      audio[start:stop, channel] = torch.from_numpy(signal)
-    start = stop
-
-  return TensorDataset(audio[:, 0:1], audio[:, 1:3])
+  for conv_id, paths in cache.fetch(list(counts)).items():
+    count = counts[conv_id]
+    for track, path in enumerate(paths):
+      audio = read_audio(path, frames=count * size)[: count * size]
+      snippets[start : start + count, track] = torch.from_numpy(audio).reshape(count, size) / 2.0
+    start += count
+  return snippets
 
 
-def split_into_chunks(
-    conv_ids: list[str], snippet_counts: dict[str, int], max_snippets: int
-) -> list[list[str]]:
-  """Group conversations so that each group fits in memory."""
-  chunks: list[list[str]] = []
-  current: list[str] = []
-  current_size = 0
-  for conv_id in conv_ids:
-    size = snippet_counts.get(conv_id, 0)
-    if size == 0:
-      continue
-    if current and current_size + size > max_snippets:
-      chunks.append(current)
-      current, current_size = [], 0
-    current.append(conv_id)
-    current_size += size
-  if current:
-    chunks.append(current)
+def group_into_chunks(counts: dict[str, int], max_snippets: int) -> list[dict[str, int]]:
+  """Consecutive conversations, grouped so that a group holds at most
+  `max_snippets` snippets (a longer conversation gets a group of its own)."""
+  chunks: list[dict[str, int]] = [{}]
+  size = 0
+  for conv_id, count in counts.items():
+    if chunks[-1] and size + count > max_snippets:
+      chunks.append({})
+      size = 0
+    chunks[-1][conv_id] = count
+    size += count
   return chunks
+
+
+def iter_chunks(
+    cache: ConversationCache,
+    counts: dict[str, int],
+    snippet_duration: int,
+    max_snippets: int,
+    timer: dict[str, float],
+) -> Iterator[torch.Tensor]:
+  """Yield the snippets of `counts`' conversations, at most `max_snippets` at a
+  time (in their order).
+
+  The next chunk is read from disk in a background thread while the current
+  one is used; `timer["waiting_for_data"]` adds up the time spent waiting.
+  """
+  chunks = group_into_chunks(counts, max_snippets)
+  with ThreadPoolExecutor(max_workers=1) as pool:
+    next_chunk = pool.submit(load_snippets, cache, chunks[0], snippet_duration)
+    for index in range(len(chunks)):
+      started = time.perf_counter()
+      snippets = next_chunk.result()
+      timer["waiting_for_data"] = timer.get("waiting_for_data", 0.0) + time.perf_counter() - started
+      if index + 1 < len(chunks):
+        next_chunk = pool.submit(load_snippets, cache, chunks[index + 1], snippet_duration)
+      yield snippets
+      del snippets
+      gc.collect()
+
+
+class RemixDataset(Dataset):
+  """Training snippets, part of them remixed on the fly from two other people.
+
+  With probability `prob`, a snippet's two tracks are replaced by one person of
+  this snippet and one person of another random snippet (usually another
+  conversation), each with a random gain of +/- `gain_db` dB, the second one
+  shifted in time. This creates many more overlapping-speech examples than
+  real conversations (where people mostly take turns) and new pairs of voices
+  at every epoch.
+
+  Random pairs are mostly easy (a man and a woman). With `pitches` (median
+  pitch of each track in semitones, NaN if unknown, see pitch.py), a share
+  `pair_prob` of the remixes picks the second person among the tracks whose
+  pitch is within `pair_semitones` of the first one: the hard case of two
+  similar voices.
+  """
+
+  def __init__(
+      self,
+      snippets: torch.Tensor,
+      prob: float,
+      gain_db: float,
+      pitches: torch.Tensor | None = None,
+      pair_prob: float = 0.0,
+      pair_semitones: float = 2.0,
+  ):
+    self.snippets = snippets  # (snippets, 2, time)
+    self.prob = prob
+    self.gain_db = gain_db
+    self.pitches = pitches  # (snippets, 2)
+    self.pair_prob = pair_prob if pitches is not None else 0.0
+    self.pair_semitones = pair_semitones
+    if self.pair_prob > 0.0:
+      flat = pitches.flatten()
+      known = (~flat.isnan()).nonzero()[:, 0]
+      order = flat[known].argsort()
+      self.sorted_tracks = known[order]  # flat indices (snippet * 2 + track), by pitch
+      self.sorted_pitches = flat[known][order]
+
+  def __len__(self) -> int:
+    return len(self.snippets)
+
+  def _close_voice(self, index: int, track: int) -> tuple[int, int] | None:
+    """A track of another snippet with a pitch close to this one, if any."""
+    pitch = self.pitches[index, track]
+    if pitch.isnan():
+      return None
+    low, high = torch.searchsorted(
+        self.sorted_pitches, torch.stack([pitch - self.pair_semitones, pitch + self.pair_semitones])
+    ).tolist()
+    for _ in range(4):  # the candidate can be this snippet's other track: retry
+      if high - low < 2:
+        return None
+      flat = int(self.sorted_tracks[int(torch.randint(low, high, ()))])
+      if flat // 2 != index:
+        return flat // 2, flat % 2
+    return None
+
+  def __getitem__(self, index: int) -> torch.Tensor:
+    tracks = self.snippets[index]
+    if len(self) < 2 or torch.rand(()) >= self.prob:
+      return tracks
+    track = int(torch.randint(2, ()))
+    first = tracks[track]
+    pair = None
+    if self.pair_prob > 0.0 and torch.rand(()) < self.pair_prob:
+      pair = self._close_voice(index, track)
+    if pair is None:
+      other = int(torch.randint(len(self) - 1, ()))
+      other += other >= index  # any snippet but this one
+      pair = other, int(torch.randint(2, ()))
+    second = self.snippets[pair[0], pair[1]]
+    second = second.roll(int(torch.randint(second.size(-1), ())))
+    gains = 10.0 ** ((torch.rand(2) * 2.0 - 1.0) * self.gain_db / 20.0)
+    return torch.stack([first, second]) * gains[:, None]

@@ -1,0 +1,29 @@
+# Image of the training job (Cloud Run GPU job, `make full_job`): CUDA torch,
+# as in uv.lock. The API uses `Dockerfile.api` (CPU torch, much smaller).
+FROM python:3.12-trixie
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    UV_NO_DEV=1 \
+    PATH="/app/.venv/bin:$PATH"
+
+# Pinned: same uv as the one that wrote uv.lock.
+COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /uvx /bin/
+
+WORKDIR /app
+
+# Dependencies first, so that a code change doesn't reinstall them.
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-install-project
+
+COPY README.md ./
+COPY src ./src
+# The train/val/test split of the conversations.
+COPY data/conversation_splits.csv ./data/
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-editable
+
+CMD ["python", "-m", "src.sonara.training.run"]

@@ -14,3 +14,14 @@ wheels/
 open-*
 raw_data
 new_flac
+
+# Training and evaluation outputs
+checkpoints/
+eval_out/
+
+# Model files: only the one the API serves is versioned.
+models/*
+!models/dprnn_v15_e34.pth
+
+# Local recordings (people's voices)
+data/*.flac

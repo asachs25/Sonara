@@ -5,9 +5,15 @@
 .DS_Store
 __pycache__
 *.py[oc]
+*.pdf
 new_flac
 raw_data
 checkpoints
+eval_out
 annette_notebook
 heru-jp_notebooks
 scripts
+data/*.flac
+# Only the model the API serves goes into the image.
+models/*
+!models/dprnn_v15_e34.pth

@@ -1,77 +1,49 @@
-"""Command line entrypoint for training (Cloud Run GPU job or local run)."""
+"""Entry point of the training job: python -m src.sonara.training.run
 
-import argparse
-from dataclasses import replace
+Everything is configured with environment variables (see .env.sample). The
+best checkpoint is uploaded to GCS every time it improves, then a JSON report
+when training is over.
+"""
+
 import json
+from pathlib import Path
 
-from src.sonara.api.utils import default_train_config, run_training_and_upload
-
-
-def parse_args(defaults) -> argparse.Namespace:
-  parser = argparse.ArgumentParser(
-      description="Train DPRNN-TasNet and upload the results to GCS."
-  )
-  parser.add_argument("--run-name", default=defaults.run_name)
-  parser.add_argument("--epochs", type=int, default=defaults.epochs)
-  parser.add_argument("--batch-size", type=int, default=defaults.batch_size)
-  parser.add_argument("--lr", type=float, default=defaults.lr, help="Adam learning rate.")
-  parser.add_argument(
-      "--fraction",
-      type=float,
-      default=defaults.fraction,
-      help="Share of the conversations used in each split (0-1).",
-  )
-  parser.add_argument("--snippet-duration", type=int, default=defaults.snippet_duration)
-  parser.add_argument("--seed", type=int, default=defaults.seed)
-  parser.add_argument(
-      "--patience",
-      type=int,
-      default=defaults.patience,
-      help="Epochs without validation improvement before stopping.",
-  )
-  parser.add_argument(
-      "--use-amp",
-      action=argparse.BooleanOptionalAction,
-      default=defaults.use_amp,
-      help="bfloat16 mixed precision on CUDA GPUs.",
-  )
-  parser.add_argument(
-      "--cleanup-cache",
-      action=argparse.BooleanOptionalAction,
-      default=defaults.cleanup_cache,
-      help="Delete the cached audio files when training is over.",
-  )
-  parser.add_argument(
-      "--max-cache-gb",
-      type=float,
-      default=defaults.max_cache_gb,
-      help="Maximum size of the audio cache (0 means no limit).",
-  )
-  parser.add_argument(
-      "--chunk-snippets",
-      type=int,
-      default=defaults.chunk_snippets,
-      help="Maximum number of snippets loaded in memory at once.",
-  )
-  return parser.parse_args()
+from src.sonara.config import env_required, env_str, gcp_project_id
+from src.sonara.training.config import TrainConfig
+from src.sonara.training.data import open_bucket
+from src.sonara.training.train import log, train
 
 
 def main() -> None:
-  defaults = default_train_config()
-  config = replace(defaults, **vars(parse_args(defaults)))
-  results, model_uri, report_uri = run_training_and_upload(config)
-  print(
-      json.dumps(
-          {
-              "status": "ok",
-              "model_gcs_uri": model_uri,
-              "report_gcs_uri": report_uri,
-              "results": results,
-          },
-          indent=2,
-      ),
-      flush=True,
+  bucket_name = env_required("GCS_BUCKET_NAME")
+  project_id = gcp_project_id()
+  bucket = open_bucket(bucket_name, project_id)
+  models_prefix = env_str("GCS_MODELS_PREFIX", "models/dprnn").strip("/")
+  out_dir = Path(env_str("SONARA_OUT_DIR", "checkpoints"))
+
+  def upload(path: Path) -> str:
+    blob_name = f"{models_prefix}/{path.name}"
+    bucket.blob(blob_name).upload_from_filename(str(path))
+    return f"gs://{bucket_name}/{blob_name}"
+
+  def on_best_checkpoint(path: Path, epoch: int, val_loss: float) -> None:
+    log(f"[sonara] uploaded best checkpoint (epoch={epoch}, val_loss={val_loss:.6f}) -> {upload(path)}")
+
+  config = TrainConfig.from_env()
+  results = train(
+      config,
+      bucket_name,
+      project_id,
+      splits_csv=Path(env_str("SPLITS_CSV_PATH", "data/conversation_splits.csv")),
+      data_prefix=env_str("GCS_DATA_PREFIX", "data/"),
+      cache_dir=Path(env_str("SONARA_CACHE_DIR", "/tmp/sonara_cache")),
+      out_dir=out_dir,
+      on_best_checkpoint=on_best_checkpoint,
   )
+
+  report = out_dir / f"{config.run_name}_report.json"
+  report.write_text(json.dumps(results, indent=2), encoding="utf-8")
+  log(json.dumps({"model": upload(Path(results["model_local_path"])), "report": upload(report)}))
 
 
 if __name__ == "__main__":
