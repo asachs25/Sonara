@@ -1,31 +1,30 @@
-"""Training settings, read from environment variables (see .env.sample)."""
+"""Training settings, read from environment variables (see .env.sample).
+
+The defaults are the settings of dprnn_v15 (the model the API uses), except
+INIT_CHECKPOINT: dprnn_v15 started from gs://<bucket>/models/dprnn/dprnn_v12_e8.pth.
+"""
 
 from dataclasses import dataclass, fields
 import os
 
 from src.sonara.config import env_bool, env_float, env_fraction, env_int, env_str
+from src.sonara.model import MODEL_SIZES
 from src.sonara.training.augment import RoomAugment
-
-# Arguments of model.build_model for each MODEL_SIZE.
-MODEL_SIZES = {
-    "small": dict(bn_chan=64, hid_size=64, n_repeats=3),
-    "medium": dict(bn_chan=128, hid_size=128, n_repeats=3),
-}
 
 
 @dataclass
 class TrainConfig:
-  run_name: str = "dprnn"
+  run_name: str = "dprnn_v15"
   epochs: int = 50
   batch_size: int = 8
-  lr: float = 3e-4
+  lr: float = 1.5e-4
   seed: int = 42
   # Share of the conversations of each split that is used.
-  data_fraction: float = 0.2
+  data_fraction: float = 0.6
   snippet_duration: int = 8  # seconds
   # Epochs without improvement of the val loss before stopping.
   patience: int = 5
-  use_amp: bool = False  # bfloat16 on CUDA
+  use_amp: bool = True  # bfloat16 on CUDA
 
   # Local audio cache (/tmp, i.e. memory, on Cloud Run).
   cleanup_cache: bool = False
@@ -33,29 +32,32 @@ class TrainConfig:
   chunk_snippets: int = 8192  # snippets held in memory at once
 
   # Model.
-  model_size: str = "small"
+  model_size: str = "deep"
   init_checkpoint: str = ""  # weights to start from: local path or gs://...
-  # Outputs corrected to sum exactly to the mixture (how dprnn_v10 was trained).
-  mixture_consistency: bool = False
 
   # Loss (see losses.conversation_loss).
   snr_max_db: float = 30.0
-  overlap_weight: float = 2.0
-  leak_weight: float = 1.0
-  silence_weight: float = 0.0
+  overlap_weight: float = 3.0
+  leak_weight: float = 2.0
+  silence_weight: float = 1.0
 
   # Data augmentation.
   mix_prob: float = 0.5  # share of training snippets remixed from two random speakers
-  mix_gain_db: float = 5.0
-  reverb_prob: float = 0.0  # simulated room, see augment.py
-  noise_prob: float = 0.0  # background noise, see augment.py
+  mix_gain_db: float = 10.0
+  # Share of the remixes pairing two voices of close pitch (see pitch.py), and
+  # how close (semitones). Val/test also report close_si_sdri: the SI-SDRi on
+  # the snippets whose two people are within this distance.
+  pair_prob: float = 0.5
+  pair_semitones: float = 2.0
+  reverb_prob: float = 0.7  # simulated room, see augment.py
+  noise_prob: float = 0.7  # background noise, see augment.py
   rt60_max: float = 0.8
   noise_snr_min_db: float = 5.0
 
   # Optimizer: "adam" or "adamw", with a linear warmup then halving on plateau.
   optimizer: str = "adamw"
-  weight_decay: float = 0.0
-  warmup_steps: int = 0
+  weight_decay: float = 1e-2
+  warmup_steps: int = 500
 
   @classmethod
   def from_env(cls) -> "TrainConfig":
@@ -79,13 +81,9 @@ class TrainConfig:
       raise ValueError(f"MODEL_SIZE must be one of {list(MODEL_SIZES)}, got {self.model_size!r}")
     if self.optimizer not in ("adam", "adamw"):
       raise ValueError(f"OPTIMIZER must be 'adam' or 'adamw', got {self.optimizer!r}")
-    for name in ("mix_prob", "reverb_prob", "noise_prob"):
+    for name in ("mix_prob", "pair_prob", "reverb_prob", "noise_prob"):
       if not 0.0 <= getattr(self, name) <= 1.0:
         raise ValueError(f"{name.upper()} must be between 0 and 1")
-    if self.mixture_consistency and self.augment.enabled:
-      # The outputs would be forced to sum to the noisy, reverberant mixture,
-      # i.e. half of the noise and of the room would land in each output.
-      raise ValueError("MIXTURE_CONSISTENCY must be false with REVERB_PROB/NOISE_PROB")
 
   @property
   def augment(self) -> RoomAugment:

@@ -148,12 +148,6 @@ def conversation_loss(
   return torch.minimum(loss_for([0, 1]), loss_for([1, 0])).mean()
 
 
-def mixture_consistency(predictions: torch.Tensor, mixtures: torch.Tensor) -> torch.Tensor:
-  """Spread the residual equally so that the outputs sum to the mixture."""
-  residual = mixtures - predictions.sum(dim=1, keepdim=True)
-  return predictions + residual / predictions.size(1)
-
-
 def best_permutation(predictions: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
   """Reorder the outputs to match the targets (best mean SI-SDR)."""
   straight = si_sdr(predictions, targets).mean(dim=1)

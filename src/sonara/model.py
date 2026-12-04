@@ -10,9 +10,18 @@ from src.sonara.audio import SAMPLE_RATE
 
 N_SPEAKERS = 2
 
+# Arguments of build_model for each MODEL_SIZE of the training.
+MODEL_SIZES = {
+    "small": dict(bn_chan=64, hid_size=64, n_repeats=3),
+    # "small" with twice as many DPRNN blocks (dprnn_v15). It can start from a
+    # "small" checkpoint: the new blocks start as identities (see
+    # training.train.load_weights).
+    "deep": dict(bn_chan=64, hid_size=64, n_repeats=6),
+}
 
-def build_model(bn_chan: int = 64, hid_size: int = 64, n_repeats: int = 3) -> DPRNNTasNet:
-  """The network; the defaults are the "small" size (see training/config.py)."""
+
+def build_model(bn_chan: int = 64, hid_size: int = 64, n_repeats: int = 6) -> DPRNNTasNet:
+  """The network; the defaults are the "deep" size of dprnn_v15."""
   return DPRNNTasNet(
       n_src=N_SPEAKERS,
       n_filters=64,
@@ -43,7 +52,7 @@ def load_model(path: Path, device: str | torch.device = "cpu") -> DPRNNTasNet:
   return model.to(device).eval()
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def suppress_leakage(
     speakers: torch.Tensor,
     frame: int = 256,
@@ -78,11 +87,26 @@ def suppress_leakage(
   return speakers * gain[:, 0]
 
 
-@torch.no_grad()
+def match_mixture_levels(estimate: torch.Tensor, mixture: torch.Tensor) -> torch.Tensor:
+  """Rescale the two outputs (2, time) so that they best add up to `mixture`.
+
+  The models are trained with a scale-invariant loss: an output can come out
+  well separated but 20 dB too quiet (it then sounds empty). The gains of the
+  least-squares fit `g0 * out0 + g1 * out1 ~ mixture` give each person back
+  their level in the recording.
+  """
+  basis = estimate.T.double()  # (time, 2)
+  gram = basis.T @ basis
+  gram = gram + 1e-9 * gram.diagonal().sum() * torch.eye(2, dtype=gram.dtype)
+  gains = torch.linalg.solve(gram, basis.T @ mixture.double())
+  # Signed: the polarity of an output is arbitrary too (the loss ignores it).
+  return estimate * gains.float()[:, None]
+
+
+@torch.inference_mode()
 def separate(
     model: DPRNNTasNet,
     mixture: torch.Tensor,
-    consistent: bool = False,
     leak_gate: bool = False,
     chunk_seconds: float = 30.0,
     overlap_seconds: float = 2.0,
@@ -90,12 +114,10 @@ def separate(
   """Split a mono 8 kHz mixture of shape (time,) into (2, time).
 
   Long recordings are processed in overlapping chunks (to bound memory),
-  stitched with a crossfade.
-
-  - `consistent=True` for models trained with MIXTURE_CONSISTENCY (dprnn_v10):
-    the outputs are corrected to sum exactly to the mixture.
-  - `leak_gate=True` attenuates the faint copy of a person left in the other
-    output while they talk alone (see `suppress_leakage`).
+  stitched with a crossfade. Each output is brought back to its level in the
+  mixture (see `match_mixture_levels`). `leak_gate=True` attenuates the faint
+  copy of a person left in the other output while they talk alone (see
+  `suppress_leakage`).
 
   The result is kept within [-1, 1].
   """
@@ -109,9 +131,7 @@ def separate(
   for start in range(0, total, chunk - overlap):
     end = min(start + chunk, total)
     piece = mixture[start:end]
-    estimate = model(piece[None].to(device))[0].cpu()
-    if consistent:
-      estimate = estimate + (piece - estimate.sum(dim=0)) / N_SPEAKERS
+    estimate = match_mixture_levels(model(piece[None].to(device))[0].cpu(), piece)
 
     if start == 0:
       speakers[:, :end] = estimate

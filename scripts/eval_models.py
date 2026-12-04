@@ -1,13 +1,13 @@
-"""Compare models on the same validation snippets, and save audio to listen to.
+"""Score models on the same snippets, and save audio to listen to.
 
-    uv run python scripts/eval_models.py models/dprnn_v10_e29.pth models/dprnn_v11_best.pth
+    uv run python scripts/eval_models.py models/dprnn_v15_e34.pth --split test --leak-gate
     uv run python scripts/eval_models.py models/*.pth --augmented   # noisy, reverberant mixtures
 
-Snippets come from the "val" conversations in LOCAL_DATA_DIR (new_flac/ by
-default; the same snippets for every model, fixed seed). Each model runs exactly like in the API (see
-model.separate) and is scored with the training metrics (losses.py). The
-first --n-audio examples are written to --out/exNN/ (mixture, references and
-each model's outputs).
+Snippets come from the conversations of --split (val by default) in
+LOCAL_DATA_DIR (new_flac/ by default; the same snippets for every model, fixed
+seed). Each model runs exactly like in the API (see model.separate) and is
+scored with the training metrics (losses.py). The first --n-audio examples are
+written to --out/exNN/ (mixture, references and each model's outputs).
 """
 
 import argparse
@@ -38,20 +38,15 @@ MIN_RMS = 1e-3  # skip snippets where one of the two people is (almost) silent
 METRICS = ("si_sdri", "si_sdri_worst", "overlap_si_sdri", "leak_db", "noise_db")
 
 
-def is_consistent(name: str) -> bool:
-  """dprnn_v10 was trained with mixture consistency, v11 and later are not."""
-  return name.startswith("dprnn_v10")
-
-
 def read_excerpt(path: Path, start: int, frames: int) -> np.ndarray:
   audio, sample_rate = sf.read(path, start=start, frames=frames, dtype="float32", always_2d=True)
   return to_mono_8k(audio, sample_rate)
 
 
-def val_snippets(count: int, seed: int = 0):
-  """Yield the two tracks of random val snippets, halved, shape (2, time)."""
+def val_snippets(count: int, seed: int = 0, split: str = "val"):
+  """Yield the two tracks of random snippets of `split`, halved, shape (2, time)."""
   with open(SPLITS_CSV) as f:
-    conv_ids = sorted(row["conversation_id"] for row in csv.DictReader(f) if row["split"] == "val")
+    conv_ids = sorted(row["conversation_id"] for row in csv.DictReader(f) if row["split"] == split)
   rng = random.Random(seed)
   rng.shuffle(conv_ids)
   size = SNIPPET_SECONDS * SAMPLE_RATE
@@ -84,6 +79,7 @@ def main() -> None:
   parser.add_argument("--n-audio", type=int, default=10)
   parser.add_argument("--out", type=Path, default=ROOT / "eval_out")
   parser.add_argument("--augmented", action="store_true", help="add room reverberation and noise")
+  parser.add_argument("--split", default="val", choices=["val", "test"])
   parser.add_argument("--leak-gate", action="store_true", help="apply the API's leak gate")
   args = parser.parse_args()
 
@@ -93,7 +89,7 @@ def main() -> None:
   scores = {name: {metric: [] for metric in METRICS} for name in models}
 
   examples = 0
-  for index, tracks in enumerate(val_snippets(args.max_examples)):
+  for index, tracks in enumerate(val_snippets(args.max_examples, split=args.split)):
     examples = index + 1
     if args.augmented:
       mixture, targets = augment(tracks[None], generator)
@@ -109,7 +105,7 @@ def main() -> None:
         sf.write(example_dir / f"ref{k}.wav", target.numpy(), SAMPLE_RATE)
 
     for name, model in models.items():
-      outputs = separate(model, mixture, consistent=is_consistent(name), leak_gate=args.leak_gate)
+      outputs = separate(model, mixture, leak_gate=args.leak_gate)
       metrics = conversation_metrics(outputs[None], targets[None], mixture[None, None])
       metrics["si_sdri"] = (metrics["si_sdri_best"] + metrics["si_sdri_worst"]) / 2
       for metric in METRICS:
@@ -124,12 +120,12 @@ def main() -> None:
       print(f"  {examples} examples")
 
   if examples == 0:
-    sys.exit(f"No usable val snippet found in {AUDIO_DIR}.")
+    sys.exit(f"No usable {args.split} snippet found in {AUDIO_DIR}.")
   summary = {
       name: {metric: float(np.mean(values)) if values else None for metric, values in model_scores.items()}
       for name, model_scores in scores.items()
   }
-  print(f"\n{examples} {'augmented ' if args.augmented else ''}val snippets (dB)")
+  print(f"\n{examples} {'augmented ' if args.augmented else ''}{args.split} snippets (dB)")
   print(f"{'model':<24}" + "".join(f"{metric:>17}" for metric in METRICS))
   for name, row in summary.items():
     print(f"{name:<24}" + "".join(f"{row[m]:>17.2f}" if row[m] is not None else f"{'-':>17}" for m in METRICS))

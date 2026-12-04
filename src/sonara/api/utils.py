@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 import zipfile
 
+from asteroid.models import DPRNNTasNet
 from fastapi import HTTPException
 from google.api_core import exceptions as google_exceptions
 from google.cloud import storage
@@ -12,22 +13,18 @@ import soundfile as sf
 import torch
 
 from src.sonara.audio import SAMPLE_RATE, to_mono_8k
-from src.sonara.config import env_bool, env_int, env_required, env_str
+from src.sonara.config import env_int, env_str
 from src.sonara.model import load_model
 
+DEFAULT_MODEL = "dprnn_v15_e34"
 
-def load_model_from_env():
-  """The model named MODEL_NAME (in MODELS_DIR), and how to run it."""
-  path = Path(env_str("MODELS_DIR", "models")) / f"{env_required('MODEL_NAME')}.pth"
+
+def load_model_from_env() -> tuple[DPRNNTasNet, str]:
+  """The model MODELS_DIR/MODEL_NAME.pth (models/dprnn_v15_e34.pth by default)."""
+  path = Path(env_str("MODELS_DIR", "models")) / f"{env_str('MODEL_NAME', DEFAULT_MODEL)}.pth"
   if not path.is_file():
     raise RuntimeError(f"Model file not found: {path}")
-
-  settings = dict(
-      # true for models trained with MIXTURE_CONSISTENCY (dprnn_v10).
-      consistent=env_bool("MODEL_MIXTURE_CONSISTENCY", False),
-      leak_gate=env_bool("LEAK_GATE", False),
-  )
-  return load_model(path), path.stem, settings
+  return load_model(path), path.stem
 
 
 @cache

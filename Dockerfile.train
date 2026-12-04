@@ -1,5 +1,5 @@
-# One image for both the API (default command) and the training job
-# (`make job_deploy` overrides the command).
+# Image of the training job (Cloud Run GPU job, `make full_job`): CUDA torch,
+# as in uv.lock. The API uses `Dockerfile.api` (CPU torch, much smaller).
 FROM python:3.12-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -20,13 +20,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 COPY README.md ./
 COPY src ./src
-COPY models ./models
-# The training job reads the train/val/test split of the conversations.
+# The train/val/test split of the conversations.
 COPY data/conversation_splits.csv ./data/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-editable
 
-EXPOSE 8080
-
-CMD ["uv", "run", "--no-sync", "uvicorn", "src.sonara.api.fast:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["python", "-m", "src.sonara.training.run"]

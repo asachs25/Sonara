@@ -1,30 +1,39 @@
+# Every variable comes from .env (loaded into the shell by direnv, see .envrc).
+
+.PHONY: run_api train_local eval_models \
+	docker_build_local docker_run docker_build_cloud docker_push docker_deploy \
+	docker_build_job docker_push_job job_deploy job_run job_executions train_logs \
+	auth_docker create_docker_repo full_local full_cloud full_job
+
 SERVICE_NAME ?= sonara-api
 
-run-api:
-	uvicorn src.sonara.api.fast:app --reload
+# --- On this machine ---------------------------------------------------------
 
-# Train on this machine with the settings of .env (CPU or local GPU).
+run_api:
+	uv run uvicorn src.sonara.api.fast:app --reload
+
+# Train with the settings of .env (CPU or local GPU).
 train_local:
 	uv run python -m src.sonara.training.run
 
-# Compare models on the same val snippets: make eval_models MODELS="models/a.pth models/b.pth"
+# Score models on the same snippets: make eval_models MODELS="models/a.pth models/b.pth"
+MODELS ?= models/dprnn_v15_e34.pth
 eval_models:
-	uv run python scripts/eval_models.py $(MODELS)
+	uv run python scripts/eval_models.py $(MODELS) --split test --leak-gate
 
-docker_image_name:
-	@echo $(GAR_IMAGE_NAME)
+# --- Docker images (API: CPU torch, Dockerfile.api; training: CUDA, Dockerfile.train)
 
 auth_docker:
-	gcloud auth configure-docker ${GCP_REGION}-docker.pkg.dev
+	gcloud auth configure-docker $(GCP_REGION)-docker.pkg.dev
 
 create_docker_repo:
-	gcloud artifacts repositories create ${DOCKER_REPO_NAME} \
+	gcloud artifacts repositories create $(DOCKER_REPO_NAME) \
 		--repository-format=docker \
-		--location=${GCP_REGION} \
+		--location=$(GCP_REGION) \
 		--description="Repository for storing Docker images"
 
 docker_build_local:
-	docker build -t sonara-api:dev .
+	docker build -f Dockerfile.api -t sonara-api:dev .
 
 docker_run:
 	docker run -p 8001:8080 --env-file .env \
@@ -33,43 +42,72 @@ docker_run:
 		sonara-api:dev
 
 docker_build_cloud:
-	docker build --platform linux/amd64 -t ${GAR_IMAGE_NAME}:prod .
+	docker build --platform linux/amd64 -f Dockerfile.api -t $(GAR_IMAGE_NAME):prod .
 
 docker_push:
-	docker push ${GAR_IMAGE_NAME}:prod
+	docker push $(GAR_IMAGE_NAME):prod
+
+docker_build_job:
+	docker build --platform linux/amd64 -f Dockerfile.train -t $(GAR_IMAGE_NAME):train .
+
+docker_push_job:
+	docker push $(GAR_IMAGE_NAME):train
+
+# --- Cloud Run ---------------------------------------------------------------
 
 docker_deploy:
-	gcloud run deploy ${SERVICE_NAME} --image ${GAR_IMAGE_NAME}:prod --region ${GCP_REGION} \
-		--memory 8Gi --cpu 4 --timeout 3600 --concurrency 1 \
-		--set-env-vars MODEL_NAME=${MODEL_NAME},MODEL_MIXTURE_CONSISTENCY=${MODEL_MIXTURE_CONSISTENCY},LEAK_GATE=${LEAK_GATE}
+	gcloud run deploy $(SERVICE_NAME) --image $(GAR_IMAGE_NAME):prod --region $(GCP_REGION) \
+		--memory 8Gi --cpu 4 --cpu-boost --timeout 3600 --concurrency 1 \
+		--set-env-vars MODEL_NAME=$(MODEL_NAME),LEAK_GATE=$(LEAK_GATE)
+
+# Settings passed to the training job (src/sonara/training/config.py documents them).
+JOB_ENV_VARS := GCP_PROJECT_ID GCS_BUCKET_NAME GCS_DATA_PREFIX GCS_MODELS_PREFIX \
+	GCS_SPLITS_BLOB_NAME SPLITS_CSV_PATH RUN_NAME EPOCHS BATCH_SIZE LR SEED \
+	DATA_FRACTION SNIPPET_DURATION PATIENCE USE_AMP CLEANUP_CACHE MAX_CACHE_GB \
+	CHUNK_SNIPPETS MODEL_SIZE INIT_CHECKPOINT SNR_MAX_DB OVERLAP_WEIGHT LEAK_WEIGHT \
+	SILENCE_WEIGHT MIX_PROB MIX_GAIN_DB PAIR_PROB PAIR_SEMITONES REVERB_PROB \
+	NOISE_PROB RT60_MAX NOISE_SNR_MIN_DB OPTIMIZER WEIGHT_DECAY WARMUP_STEPS
+comma := ,
+empty :=
+space := $(empty) $(empty)
+JOB_ENV := $(subst $(space),$(comma),$(strip $(foreach var,$(JOB_ENV_VARS),$(var)=$($(var)))))
 
 job_deploy:
-	gcloud beta run jobs deploy ${CLOUD_RUN_JOB_NAME} \
-		--image ${GAR_IMAGE_NAME}:prod \
-		--region ${GCP_JOB_REGION} \
-		--project ${GCP_PROJECT_ID} \
-		--command uv \
-		--args run,--no-sync,python,-m,src.sonara.training.run \
-		--cpu ${JOB_CPU} \
-		--memory ${JOB_MEMORY} \
-		--gpu ${JOB_GPU} \
-		--gpu-type ${JOB_GPU_TYPE} \
+	gcloud beta run jobs deploy $(CLOUD_RUN_JOB_NAME) \
+		--image $(GAR_IMAGE_NAME):train \
+		--region $(GCP_JOB_REGION) \
+		--project $(GCP_PROJECT_ID) \
+		--cpu $(JOB_CPU) \
+		--memory $(JOB_MEMORY) \
+		--gpu $(JOB_GPU) \
+		--gpu-type $(JOB_GPU_TYPE) \
 		--no-gpu-zonal-redundancy \
-		--task-timeout ${JOB_TIMEOUT} \
-		--max-retries ${JOB_MAX_RETRIES} \
-		--set-env-vars "GCP_PROJECT_ID=${GCP_PROJECT_ID},GCS_BUCKET_NAME=${GCS_BUCKET_NAME},GCS_DATA_PREFIX=${GCS_DATA_PREFIX},GCS_MODELS_PREFIX=${GCS_MODELS_PREFIX},GCS_SPLITS_BLOB_NAME=${GCS_SPLITS_BLOB_NAME},SPLITS_CSV_PATH=${SPLITS_CSV_PATH},RUN_NAME=${RUN_NAME},EPOCHS=${EPOCHS},BATCH_SIZE=${BATCH_SIZE},LR=${LR},SEED=${SEED},DATA_FRACTION=${DATA_FRACTION},SNIPPET_DURATION=${SNIPPET_DURATION},PATIENCE=${PATIENCE},USE_AMP=${USE_AMP},CLEANUP_CACHE=${CLEANUP_CACHE},MAX_CACHE_GB=${MAX_CACHE_GB},CHUNK_SNIPPETS=${CHUNK_SNIPPETS},MODEL_SIZE=${MODEL_SIZE},INIT_CHECKPOINT=${INIT_CHECKPOINT},MIXTURE_CONSISTENCY=${MIXTURE_CONSISTENCY},SNR_MAX_DB=${SNR_MAX_DB},OVERLAP_WEIGHT=${OVERLAP_WEIGHT},LEAK_WEIGHT=${LEAK_WEIGHT},SILENCE_WEIGHT=${SILENCE_WEIGHT},MIX_PROB=${MIX_PROB},MIX_GAIN_DB=${MIX_GAIN_DB},REVERB_PROB=${REVERB_PROB},NOISE_PROB=${NOISE_PROB},RT60_MAX=${RT60_MAX},NOISE_SNR_MIN_DB=${NOISE_SNR_MIN_DB},OPTIMIZER=${OPTIMIZER},WEIGHT_DECAY=${WEIGHT_DECAY},WARMUP_STEPS=${WARMUP_STEPS}"
+		--task-timeout $(JOB_TIMEOUT) \
+		--max-retries $(JOB_MAX_RETRIES) \
+		--set-env-vars "$(JOB_ENV)"
 
 job_run:
-	gcloud run jobs execute ${CLOUD_RUN_JOB_NAME} \
-		--region ${GCP_JOB_REGION} \
-		--project ${GCP_PROJECT_ID} \
+	gcloud run jobs execute $(CLOUD_RUN_JOB_NAME) \
+		--region $(GCP_JOB_REGION) \
+		--project $(GCP_PROJECT_ID) \
 		--wait
 
 job_executions:
 	gcloud run jobs executions list \
-		--job ${CLOUD_RUN_JOB_NAME} \
-		--region ${GCP_JOB_REGION} \
-		--project ${GCP_PROJECT_ID}
+		--job $(CLOUD_RUN_JOB_NAME) \
+		--region $(GCP_JOB_REGION) \
+		--project $(GCP_PROJECT_ID)
+
+# Epoch logs of the latest execution of the job: make train_logs [JOB=sonara-train-v15]
+JOB ?= $(CLOUD_RUN_JOB_NAME)
+train_logs:
+	@execution=$$(gcloud run jobs executions list --job $(JOB) --region $(GCP_JOB_REGION) --project $(GCP_PROJECT_ID) --limit 1 --format='value(metadata.name)'); \
+	echo "== $$execution"; \
+	gcloud logging read "resource.type=cloud_run_job AND labels.\"run.googleapis.com/execution_name\"=$$execution AND (textPayload:\"[sonara]\" OR textPayload:\"[epoch\" OR severity>=ERROR)" \
+		--project $(GCP_PROJECT_ID) --freshness=30d --order=asc --limit=1000 \
+		--format='value(timestamp.date("%Y-%m-%d %H:%M",tz=LOCAL),textPayload)'
+
+# --- Everything at once ------------------------------------------------------
 
 full_local:
 	@$(MAKE) docker_build_local
@@ -81,7 +119,7 @@ full_cloud:
 	@$(MAKE) docker_deploy
 
 full_job:
-	@$(MAKE) docker_build_cloud
-	@$(MAKE) docker_push
+	@$(MAKE) docker_build_job
+	@$(MAKE) docker_push_job
 	@$(MAKE) job_deploy
 	@$(MAKE) job_run

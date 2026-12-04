@@ -1,6 +1,7 @@
 """HTTP API: separate the two people of a recorded conversation.
 
-Run locally with `make run-api`. The model is set in .env (MODEL_NAME, ...).
+Run locally with `make run_api`. Settings (all optional, see .env.sample):
+MODEL_NAME, MODELS_DIR, LEAK_GATE, PREDICT_MAX_SECONDS.
 """
 
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from src.sonara.api.utils import (
     upload_to_gcs,
 )
 from src.sonara.audio import SAMPLE_RATE
+from src.sonara.config import env_bool
 from src.sonara.model import separate
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -28,8 +30,9 @@ logger = logging.getLogger("sonara")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
   """Load the model once, when the server starts."""
-  app.state.model, app.state.model_name, app.state.settings = load_model_from_env()
-  logger.info("model %s loaded with %s", app.state.model_name, app.state.settings)
+  app.state.model, app.state.model_name = load_model_from_env()
+  app.state.leak_gate = env_bool("LEAK_GATE", True)
+  logger.info("model %s loaded (leak_gate=%s)", app.state.model_name, app.state.leak_gate)
   yield
 
 
@@ -63,7 +66,7 @@ def predict(
   started = time.perf_counter()
 
   mixture = read_mixture(file.file if file else download_from_gcs(gcs_uri))
-  speakers = separate(app.state.model, mixture, **app.state.settings)
+  speakers = separate(app.state.model, mixture, leak_gate=app.state.leak_gate)
   wav_files = to_wav_files(speakers)
 
   logger.info(

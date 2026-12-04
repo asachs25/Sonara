@@ -58,4 +58,4 @@ def env_bool(name: str, default: bool) -> bool:
 
 
 def gcp_project_id() -> str | None:
-  return os.getenv("GCP_PROJECT_ID") or os.getenv("GCP_PROJECT")
+  return _raw("GCP_PROJECT_ID")

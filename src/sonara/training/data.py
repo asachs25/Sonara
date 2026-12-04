@@ -23,6 +23,7 @@ import torch
 from torch.utils.data import Dataset
 
 from src.sonara.audio import SAMPLE_RATE, convert_flac_to_8k, read_audio
+from src.sonara.config import env_str
 
 TRACKS = ("speaker_a.flac", "speaker_b.flac")
 SPLITS = ("train", "val", "test")
@@ -41,7 +42,7 @@ def open_bucket(bucket_name: str, project_id: str | None = None) -> storage.Buck
 def read_splits(local_path: Path, bucket: storage.Bucket) -> pd.DataFrame:
   """The conversation_id -> split table, downloaded from GCS if not on disk."""
   if not local_path.is_file():
-    blob_name = os.getenv("GCS_SPLITS_BLOB_NAME", "splits/conversation_splits.csv")
+    blob_name = env_str("GCS_SPLITS_BLOB_NAME", "splits/conversation_splits.csv")
     blob = bucket.blob(blob_name)
     if not blob.exists():
       raise FileNotFoundError(
@@ -235,24 +236,69 @@ class RemixDataset(Dataset):
   shifted in time. This creates many more overlapping-speech examples than
   real conversations (where people mostly take turns) and new pairs of voices
   at every epoch.
+
+  Random pairs are mostly easy (a man and a woman). With `pitches` (median
+  pitch of each track in semitones, NaN if unknown, see pitch.py), a share
+  `pair_prob` of the remixes picks the second person among the tracks whose
+  pitch is within `pair_semitones` of the first one: the hard case of two
+  similar voices.
   """
 
-  def __init__(self, snippets: torch.Tensor, prob: float, gain_db: float):
+  def __init__(
+      self,
+      snippets: torch.Tensor,
+      prob: float,
+      gain_db: float,
+      pitches: torch.Tensor | None = None,
+      pair_prob: float = 0.0,
+      pair_semitones: float = 2.0,
+  ):
     self.snippets = snippets  # (snippets, 2, time)
     self.prob = prob
     self.gain_db = gain_db
+    self.pitches = pitches  # (snippets, 2)
+    self.pair_prob = pair_prob if pitches is not None else 0.0
+    self.pair_semitones = pair_semitones
+    if self.pair_prob > 0.0:
+      flat = pitches.flatten()
+      known = (~flat.isnan()).nonzero()[:, 0]
+      order = flat[known].argsort()
+      self.sorted_tracks = known[order]  # flat indices (snippet * 2 + track), by pitch
+      self.sorted_pitches = flat[known][order]
 
   def __len__(self) -> int:
     return len(self.snippets)
+
+  def _close_voice(self, index: int, track: int) -> tuple[int, int] | None:
+    """A track of another snippet with a pitch close to this one, if any."""
+    pitch = self.pitches[index, track]
+    if pitch.isnan():
+      return None
+    low, high = torch.searchsorted(
+        self.sorted_pitches, torch.stack([pitch - self.pair_semitones, pitch + self.pair_semitones])
+    ).tolist()
+    for _ in range(4):  # the candidate can be this snippet's other track: retry
+      if high - low < 2:
+        return None
+      flat = int(self.sorted_tracks[int(torch.randint(low, high, ()))])
+      if flat // 2 != index:
+        return flat // 2, flat % 2
+    return None
 
   def __getitem__(self, index: int) -> torch.Tensor:
     tracks = self.snippets[index]
     if len(self) < 2 or torch.rand(()) >= self.prob:
       return tracks
-    other = int(torch.randint(len(self) - 1, ()))
-    other += other >= index  # any snippet but this one
-    first = tracks[int(torch.randint(2, ()))]
-    second = self.snippets[other, int(torch.randint(2, ()))]
+    track = int(torch.randint(2, ()))
+    first = tracks[track]
+    pair = None
+    if self.pair_prob > 0.0 and torch.rand(()) < self.pair_prob:
+      pair = self._close_voice(index, track)
+    if pair is None:
+      other = int(torch.randint(len(self) - 1, ()))
+      other += other >= index  # any snippet but this one
+      pair = other, int(torch.randint(2, ()))
+    second = self.snippets[pair[0], pair[1]]
     second = second.roll(int(torch.randint(second.size(-1), ())))
     gains = 10.0 ** ((torch.rand(2) * 2.0 - 1.0) * self.gain_db / 20.0)
     return torch.stack([first, second]) * gains[:, None]

@@ -11,8 +11,8 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from src.sonara.model import build_model
-from src.sonara.training.config import MODEL_SIZES, TrainConfig
+from src.sonara.model import MODEL_SIZES, build_model
+from src.sonara.training.config import TrainConfig
 from src.sonara.training.data import (
     ConversationCache,
     RemixDataset,
@@ -22,11 +22,8 @@ from src.sonara.training.data import (
     read_splits,
     sample_conversations,
 )
-from src.sonara.training.losses import (
-    conversation_loss,
-    conversation_metrics,
-    mixture_consistency,
-)
+from src.sonara.training.losses import conversation_loss, conversation_metrics
+from src.sonara.training.pitch import median_pitch
 
 # Called with (checkpoint path, epoch, val loss) every time the model improves.
 OnBestCheckpoint = Callable[[Path, int, float], None]
@@ -51,8 +48,28 @@ def load_weights(model: nn.Module, source: str, project_id: str | None, tmp_dir:
     path = tmp_dir / "init_checkpoint.pth"
     path.parent.mkdir(parents=True, exist_ok=True)
     open_bucket(bucket_name, project_id).blob(blob_name).download_to_filename(str(path))
-  model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
-  log(f"[sonara] initialised weights from {source}")
+  weights = torch.load(path, map_location="cpu", weights_only=True)
+  missing = [key for key in model.state_dict() if key not in weights]
+  if not missing:
+    model.load_state_dict(weights)
+    log(f"[sonara] initialised weights from {source}")
+    return
+
+  # A deeper model than the checkpoint: only whole DPRNN blocks may be missing.
+  # They are appended after the loaded ones and start as identities (each block
+  # adds its normalised output to its input: zero gains, zero output), so the
+  # model starts exactly where the checkpoint was, then learns to use them.
+  if not all(key.startswith("masker.net.") for key in missing):
+    raise ValueError(f"{source} doesn't match the model: missing {missing[:5]}")
+  model.load_state_dict(weights, strict=False)
+  new_blocks = sorted({int(key.split(".")[2]) for key in missing})
+  with torch.no_grad():
+    for index in new_blocks:
+      block = model.masker.net[index]
+      for norm in (block.intra_norm, block.inter_norm):
+        norm.gamma.zero_()
+        norm.beta.zero_()
+  log(f"[sonara] initialised weights from {source}, new identity blocks {new_blocks}")
 
 
 class Step:
@@ -77,10 +94,7 @@ class Step:
 
   def separate(self, mixtures: torch.Tensor) -> torch.Tensor:
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-      predictions = self.model(mixtures).float()
-    if self.config.mixture_consistency:
-      predictions = mixture_consistency(predictions, mixtures)
-    return predictions
+      return self.model(mixtures).float()
 
   def loss(
       self, predictions: torch.Tensor, targets: torch.Tensor, mixtures: torch.Tensor
@@ -109,7 +123,15 @@ def train_one_epoch(
   loss_sum = torch.zeros((), device=step.device)  # kept on the GPU: no sync per batch
   items = 0
   for snippets in iter_chunks(cache, counts, config.snippet_duration, config.chunk_snippets, timer):
-    dataset = RemixDataset(snippets, config.mix_prob, config.mix_gain_db)
+    pitches = None
+    if config.pair_prob > 0.0 and config.mix_prob > 0.0:
+      started = time.perf_counter()
+      pitches = median_pitch(snippets, step.device)
+      timer["pitch"] = timer.get("pitch", 0.0) + time.perf_counter() - started
+    dataset = RemixDataset(
+        snippets, config.mix_prob, config.mix_gain_db,
+        pitches, config.pair_prob, config.pair_semitones,
+    )  # fmt: skip
     loader = DataLoader(
         dataset, batch_size=config.batch_size, shuffle=True, pin_memory=step.device.type == "cuda"
     )
@@ -141,10 +163,14 @@ class Scores:
     self.items = 0
     self.values: dict[str, list[torch.Tensor]] = {}  # per-snippet values, NaN = n/a
 
-  def add(self, loss, predictions, targets, mixtures) -> None:
+  def add(self, loss, predictions, targets, mixtures, close: torch.Tensor) -> None:
+    """`close`: per snippet, whether its two people have voices of close pitch."""
     self.loss_sum = self.loss_sum.to(loss.device) + loss.detach().double() * len(targets)
     self.items += len(targets)
-    for name, values in conversation_metrics(predictions, targets, mixtures).items():
+    metrics = conversation_metrics(predictions, targets, mixtures)
+    si_sdri = (metrics["si_sdri_best"] + metrics["si_sdri_worst"]) / 2.0
+    metrics["close_si_sdri"] = torch.where(close.to(si_sdri.device), si_sdri, torch.nan)
+    for name, values in metrics.items():
       self.values.setdefault(name, []).append(values.detach())
 
   def summary(self) -> dict[str, float]:
@@ -152,6 +178,8 @@ class Scores:
         name: torch.cat(values).double().nanmean().item() for name, values in self.values.items()
     }
     means["si_sdri"] = (means["si_sdri_best"] + means["si_sdri_worst"]) / 2.0
+    close = torch.cat(self.values["close_si_sdri"])
+    means["close_share"] = (~close.isnan()).double().mean().item() if len(close) else 0.0
     means["loss"] = self.loss_sum.item() / max(1, self.items)
     return means
 
@@ -173,11 +201,14 @@ def evaluate(
   generator = torch.Generator(device=step.device).manual_seed(config.seed + 1)
 
   for snippets in iter_chunks(cache, counts, config.snippet_duration, config.chunk_snippets, timer):
-    for tracks in DataLoader(snippets, batch_size=config.batch_size):
+    pitches = median_pitch(snippets, step.device)
+    close = (pitches[:, 0] - pitches[:, 1]).abs() <= config.pair_semitones  # False if NaN
+    for tracks, close_batch in DataLoader(list(zip(snippets, close)), batch_size=config.batch_size):
       for variant in variants:
         mixtures, targets = step.mix(tracks, generator, augmented=variant == "augmented")
         predictions = step.separate(mixtures)
-        scores[variant].add(step.loss(predictions, targets, mixtures), predictions, targets, mixtures)
+        loss = step.loss(predictions, targets, mixtures)
+        scores[variant].add(loss, predictions, targets, mixtures, close_batch)
   return {variant: s.summary() for variant, s in scores.items()}
 
 
@@ -186,7 +217,8 @@ def describe(metrics: dict[str, float]) -> str:
       f"si_sdri={metrics['si_sdri']:.2f}dB "
       f"(best={metrics['si_sdri_best']:.2f} worst={metrics['si_sdri_worst']:.2f}) "
       f"ovl_si_sdri={metrics['overlap_si_sdri']:.2f}dB "
-      f"leak={metrics['leak_db']:.1f}dB noise={metrics['noise_db']:.1f}dB"
+      f"leak={metrics['leak_db']:.1f}dB noise={metrics['noise_db']:.1f}dB "
+      f"close_si_sdri={metrics['close_si_sdri']:.2f}dB ({metrics['close_share']:.0%} of snippets)"
   )
 
 
